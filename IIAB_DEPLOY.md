@@ -244,8 +244,9 @@ images), so it is run first and is not added twice. Stage roles (`0-init`,
 variables. Other roles get both variables appended to
 `/etc/iiab/local_vars.yml` before the changed-role play. The play uses
 `./runrole --add` so stage roles and roles without an install variable still
-run; `--add` only forces `<role>_install` for that run, so the exported
-`<role>_enabled: True` still comes from `local_vars.yml`.
+run. The deploy writes both variables itself, so this works whether `--add`
+persists the install override (newer `runrole`) or applies it for one run only
+(older `runrole`).
 
 A change under `modules/` makes the first boot run
 `modules/tests/get_curl.yml`. Disable that with `--no-module-tests`.

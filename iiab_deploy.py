@@ -2607,9 +2607,10 @@ if [ -n "$(printf '%s' "${ROLES:-}" | tr -d '[:space:]')" ]; then
     # local_vars.yml, and tracks state).  Images from before "simplify
     # runroles" only ship runroles-base.yml, so keep that as a fallback.
     # --add is needed for stage roles (7-edu-apps, 9-local-addons, ...) and any
-    # role whose install prefix is not in local_vars.yml. It only forces
-    # <prefix>_install for this run; the loop above still writes
-    # <prefix>_enabled so services start and the menu updater sees them.
+    # role whose install prefix is not in local_vars.yml. Newer runrole persists
+    # <prefix>_install by default; older runrole applies it for this run only.
+    # The loop above already writes both <prefix>_install and <prefix>_enabled,
+    # so either behavior keeps the desired state and starts the service.
     if [ "${#RUN_ROLES[@]}" -eq 0 ] && [ -f runrole-base.yml ]; then
         ansible-playbook -i ansible_hosts runrole-base.yml --connection=local
         ROLES_RC=$?
