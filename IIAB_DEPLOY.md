@@ -328,7 +328,10 @@ Logs and state are under:
 /var/lib/iiab-deploy/{attempted,done,failed}
 ```
 
-The unit does not retry automatically after a failed attempt. To retry:
+The unit does not retry automatically after a failed attempt. It writes
+`failed` and restarts the console getty, so the machine returns to a login
+prompt instead of sitting on the last install line. Later boots also come up
+normally: the unit is skipped by its `ConditionPathExists=` checks. To retry,
 remove `/var/lib/iiab-deploy/{attempted,failed}` and reboot or start
 `iiab-deploy-firstboot.service` again.
 
@@ -336,7 +339,8 @@ remove `/var/lib/iiab-deploy/{attempted,failed}` and reboot or start
 
 The unit sends stdout/stderr to the journal and mirrors them to the local
 consoles. On a physical machine the install takes over `tty1` (HDMI) and
-stops the login prompt until the next boot. On a serial console it writes to
+stops the login prompt while it runs; on a failed install the getty is
+restarted so the console does not look hung. On a serial console it writes to
 the UART the kernel is actually using (for example `ttyAMA10,115200` on a
 Pi 5, or `ttyS0` on older boards). The same output is in the journal and in
 `/var/log/iiab-deploy/firstboot.log`.

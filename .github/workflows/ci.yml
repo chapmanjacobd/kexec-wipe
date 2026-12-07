@@ -38,6 +38,9 @@ jobs:
           bash -n scripts/qemu-full-install-test.sh
           echo "All syntax checks passed."
 
+      - name: Test first-boot unit invariants
+        run: python3 -m unittest discover -s tests -v
+
       - name: Verify duplicated SSTAT parsing stays in sync
         run: |
           # sanitize_log_state is duplicated in lib/sanitize.sh (host bash) and

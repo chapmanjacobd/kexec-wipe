@@ -2207,9 +2207,11 @@ FIRSTBOOT_UNIT = r'''[Unit]
 Description=IIAB deploy first-boot install
 Wants=network-online.target cloud-final.service
 After=cloud-final.service network-online.target
-# Show the install on the local display instead of a login prompt.  getty
-# comes back on the next boot.
-Conflicts=getty@tty1.service
+# Do NOT use Conflicts=getty@tty1.service here.  systemd resolves Conflicts=
+# when it builds the boot transaction, before it evaluates ConditionPathExists=,
+# so a skipped unit still stops getty on every boot: after a failed install the
+# console would show nothing but the last cloud-init message and no login
+# prompt.  The script stops getty while it runs and restarts it if it fails.
 ConditionPathExists=!/var/lib/iiab-deploy/attempted
 ConditionPathExists=!/var/lib/iiab-deploy/done
 ConditionPathExists=!/var/lib/iiab-deploy/failed
@@ -2250,8 +2252,10 @@ LOG="$LOG_DIR/firstboot.log"
 # Show the install on the local consoles instead of a login prompt.  The
 # kernel's /dev/console is not necessarily the HDMI VT (the cmdline may point
 # it at a serial or Bluetooth UART), so collect the real console devices and
-# write to them explicitly.  getty comes back on the next boot.
+# write to them explicitly.  on_exit restarts these gettys if the install
+# fails, so the console login comes back without a reboot.
 CONSOLES=()
+STOPPED_GETTYS=()
 if [ -c /dev/tty1 ]; then
     CONSOLES+=(/dev/tty1)
 fi
@@ -2265,12 +2269,22 @@ for tty in $(cat /sys/class/tty/console/active 2>/dev/null || true); do
 done
 for dev in "${CONSOLES[@]}"; do
     if [ "$dev" = "/dev/tty1" ]; then
-        systemctl stop getty@tty1.service 2>/dev/null || true
+        unit=getty@tty1.service
     else
-        systemctl stop "serial-getty@${dev#/dev/}.service" 2>/dev/null || true
+        unit="serial-getty@${dev#/dev/}.service"
     fi
+    systemctl stop "$unit" 2>/dev/null || true
+    STOPPED_GETTYS+=("$unit")
     printf '\033[2J\033[H' > "$dev" 2>/dev/null || true
 done
+restore_gettys() {
+    for unit in "${STOPPED_GETTYS[@]}"; do
+        systemctl start "$unit" 2>/dev/null || true
+    done
+}
+# The full handler is installed once its helpers are defined.  Until then, an
+# early exit (for example a missing config.env) must still restore the console.
+trap restore_gettys EXIT
 
 # tee adds a log file that can be followed over SSH, and mirrors the install
 # to the local consoles.  tee's own stdout still goes to the journal.
@@ -2302,6 +2316,7 @@ MODULE_RC=""
 RESULT="$STATE_DIR/result.json"
 STATE_DIFF=""
 FAILED=0
+REBOOTING=0
 
 section() { echo; echo "===== IIAB_DEPLOY: $* ====="; }
 
@@ -2384,6 +2399,17 @@ on_exit() {
     rc=$?
     if [ ! -f "$STATE_DIR/done" ] && [ ! -f "$STATE_DIR/failed" ]; then
         finish failed
+    fi
+    # A successful install reboots, so getty only needs to come back when the
+    # install failed or the reboot could not be started.  Without this the
+    # console stays on the install output with no login prompt.
+    if [ "$REBOOTING" != "1" ]; then
+        if [ -f "$STATE_DIR/failed" ]; then
+            echo
+            echo "IIAB deploy failed; console login restored. Log: $LOG"
+            echo "Retry: rm -f $STATE_DIR/attempted $STATE_DIR/failed && systemctl start iiab-deploy-firstboot"
+        fi
+        restore_gettys
     fi
     # Report failure to systemd too: with RemainAfterExit=yes a failed deploy
     # must not leave the unit looking active/successful.
@@ -2734,11 +2760,15 @@ if [ "$FAILED" -eq 0 ]; then
     finish success
     echo "Rebooting to activate installed services"
     if command -v systemctl >/dev/null 2>&1; then
-        systemctl reboot || \
+        if systemctl reboot; then
+            REBOOTING=1
+        else
             echo "WARNING: automatic reboot failed; reboot the target manually"
+        fi
+    elif reboot; then
+        REBOOTING=1
     else
-        reboot || \
-            echo "WARNING: automatic reboot failed; reboot the target manually"
+        echo "WARNING: automatic reboot failed; reboot the target manually"
     fi
 else
     finish failed
