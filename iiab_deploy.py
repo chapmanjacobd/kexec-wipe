@@ -183,6 +183,18 @@ def run(
     return p
 
 
+def sync_filesystem(path: str | Path) -> None:
+    """Flush just the filesystem that contains path.
+
+    A bare ``sync`` waits for every dirty filesystem on the host, which can
+    stall for minutes behind unrelated writes.  ``sync -f`` (syncfs) flushes
+    only the filesystem holding path.  Note that ``fsync`` on the mountpoint
+    directory is not a substitute: it does not write back the file data below
+    that directory.
+    """
+    run(["sync", "-f", str(path)])
+
+
 def _local_privileged_command(cmd: list[str]) -> list[str]:
     if os.geteuid() == 0:
         return cmd
@@ -1978,7 +1990,9 @@ def write_local_image(
         die(f"writing {device} failed (dd exit {writer_rc})")
     if decompressor_rc != 0:
         die(f"decompressing {image_path.name} failed (exit {decompressor_rc})")
-    run(["sync"])
+    # dd already flushed the image: oflag=direct bypasses the page cache and
+    # conv=fsync issues the device cache flush.  A system-wide sync here would
+    # only wait for unrelated filesystems on the host.
     run(
         _local_privileged_command(["blockdev", "--rereadpt", device]),
         check=False,
@@ -2164,7 +2178,9 @@ def install_local_payload(stage: Path, device: str) -> None:
             ):
                 text += " console=ttyS0,115200"
             cmdline.write_text(text + "\n", encoding="utf-8")
-        run(["sync"])
+        sync_filesystem(root_dir)
+        if boot_dir is not None and boot_mounted:
+            sync_filesystem(boot_dir)
     finally:
         if boot_mounted:
             run(
