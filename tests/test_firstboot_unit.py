@@ -109,6 +109,25 @@ class FirstbootStartupTest(unittest.TestCase):
         )
 
 
+class FirstbootStateTest(unittest.TestCase):
+    """kexec-wipe records state; CI owns the expected-state comparison."""
+
+    def test_installer_does_not_compare_ci_expected_state(self) -> None:
+        # A deploy layers tiny on top of whatever image the target booted, so
+        # CI's exact profile-state check would report the base image's extra
+        # apps as a diff.  The expected-state files are for CI image builds.
+        script = IIAB_DEPLOY.FIRSTBOOT_SH
+        self.assertNotIn("expected_state", script)
+        self.assertNotIn("state.diff", script)
+
+    def test_installer_records_the_final_state(self) -> None:
+        script = IIAB_DEPLOY.FIRSTBOOT_SH
+        self.assertIn('cp /etc/iiab/iiab_state.yml "$LOG_DIR/state.yml"', script)
+        self.assertIn(
+            '"state_file": os.environ.get("STATE_FILE", "")', script
+        )
+
+
 class UserconfigMaskTest(unittest.TestCase):
     def test_rpi_payload_masks_the_user_dialog(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

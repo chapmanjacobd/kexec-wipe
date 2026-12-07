@@ -2339,7 +2339,7 @@ ADMIN_CONSOLE_RC=""
 ROLES_RC=""
 MODULE_RC=""
 RESULT="$STATE_DIR/result.json"
-STATE_DIFF=""
+STATE_FILE=""
 FAILED=0
 REBOOTING=0
 
@@ -2358,7 +2358,7 @@ write_result() {
     export PROFILE HOSTNAME ROLES ROLES_AUTO ROLES_OVERRIDE ADMIN_CONSOLE
     export ADMIN_CONSOLE_REF ADMIN_CONSOLE_REFS INSTALL_RC
     export ADMIN_CONSOLE_RC
-    export ROLES_RC MODULE_RC LOG FAILED STATE_DIFF
+    export ROLES_RC MODULE_RC LOG FAILED STATE_FILE
     python3 - "$RESULT" <<'PY' || true
 import json, os, sys
 
@@ -2400,7 +2400,7 @@ data = {
     "roles_rc": as_int("ROLES_RC"),
     "module_tests_rc": as_int("MODULE_RC"),
     "log": os.environ.get("LOG"),
-    "state_diff": os.environ.get("STATE_DIFF", ""),
+    "state_file": os.environ.get("STATE_FILE", ""),
 }
 with open(sys.argv[1], "w") as fh:
     json.dump(data, fh, indent=2, sort_keys=True)
@@ -2866,15 +2866,15 @@ if [ "${ADMIN_CONSOLE:-1}" = "1" ]; then
     }
 fi
 
-EXPECTED=".github/workflows/tests/expected_state_tiny_image.yml"
-if [ -f "$EXPECTED" ] && [ -f /etc/iiab/iiab_state.yml ]; then
-    section "Comparing IIAB state"
-    sort "$EXPECTED" > /tmp/iiab-deploy-expected.sorted
-    sort /etc/iiab/iiab_state.yml > /tmp/iiab-deploy-state.sorted
-    diff -u /tmp/iiab-deploy-expected.sorted /tmp/iiab-deploy-state.sorted > "$LOG_DIR/state.diff" || true
-    STATE_DIFF="$LOG_DIR/state.diff"
-    echo "State diff: $STATE_DIFF ($(wc -l < "$STATE_DIFF") lines)"
-    head -60 "$STATE_DIFF" || true
+# Record the final state for inspection.  Expected-state comparison belongs to
+# CI's image builds: they start from a known profile, while a deploy layers the
+# tiny profile on top of whatever image the target booted, so the base image's
+# already-installed apps (which IIAB cannot uninstall) would look like a diff.
+section "Recording IIAB state"
+if [ -f /etc/iiab/iiab_state.yml ]; then
+    cp /etc/iiab/iiab_state.yml "$LOG_DIR/state.yml"
+    STATE_FILE="$LOG_DIR/state.yml"
+    echo "State file: $STATE_FILE"
 fi
 
 section "IIAB summary"
@@ -4309,8 +4309,8 @@ def print_result(result: dict[str, Any] | None, remote: Remote) -> None:
         print(f"  roles:        {result.get('roles_rc')}")
         print(f"  modules:      {result.get('module_tests_rc')}")
         print(f"  Log:          {result.get('log', '')}")
-        if result.get("state_diff"):
-            print(f"  State diff:   {result['state_diff']}")
+        if result.get("state_file"):
+            print(f"  State file:   {result['state_file']}")
     else:
         print("No result.json was found; the install may still be running.")
     print("=" * 70)

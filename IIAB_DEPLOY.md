@@ -313,7 +313,10 @@ The injected unit is `iiab-deploy-firstboot.service`. On first boot it:
    branch. Multiple Admin Console PRs can be comma-separated; they are
    merge-checked, then fetched and merged in the order provided.
 7. Runs the changed-role play (`runroles-base.yml` plus the selected roles),
-   then the module tests if applicable, and writes a state diff.
+   then the module tests if applicable, and records the final IIAB state.
+   Expected-state comparison stays in CI, whose image builds start from a
+   known profile; a deploy layers the tiny profile on top of an arbitrary
+   image whose already-installed apps cannot be uninstalled.
 8. Writes `result.json` and a `done` or `failed` marker.
 9. Reboots after a successful install so newly installed services, including
    the IIAB Wi-Fi hotspot, activate.
@@ -323,7 +326,7 @@ Logs and state are under:
 ```
 /var/log/iiab-deploy/firstboot.log
 /var/log/iiab-deploy/ansible-roles.log
-/var/log/iiab-deploy/state.diff
+/var/log/iiab-deploy/state.yml
 /var/lib/iiab-deploy/result.json
 /var/lib/iiab-deploy/{pending,attempted,done,failed}
 ```
