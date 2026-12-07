@@ -325,22 +325,30 @@ Logs and state are under:
 /var/log/iiab-deploy/ansible-roles.log
 /var/log/iiab-deploy/state.diff
 /var/lib/iiab-deploy/result.json
-/var/lib/iiab-deploy/{attempted,done,failed}
+/var/lib/iiab-deploy/{pending,attempted,done,failed}
 ```
 
+While `/var/lib/iiab-deploy/pending` exists, a systemd drop-in keeps
+`getty@tty1` and the serial getty from starting, so the console shows the boot
+log instead of a login prompt. The installer renames `pending` to `attempted`
+as its first action, so the marker never survives an attempt.
+
 The unit does not retry automatically after a failed attempt. It writes
-`failed` and restarts the console getty, so the machine returns to a login
-prompt instead of sitting on the last install line. Later boots also come up
-normally: the unit is skipped by its `ConditionPathExists=` checks. To retry,
-remove `/var/lib/iiab-deploy/{attempted,failed}` and reboot or start
+`failed` and leaves the install log on the console instead of starting a getty
+over it. Later boots also come up normally: the unit is skipped by its
+`ConditionPathExists=` checks, and getty starts because `pending` is gone. On a
+VT console, press `Ctrl+Alt+F2` right away for a login prompt on `tty2`; on a
+serial console, log in over SSH or reboot. To retry, remove
+`/var/lib/iiab-deploy/{attempted,failed}` and reboot or start
 `iiab-deploy-firstboot.service` again.
 
 ## Watching the install
 
 The unit sends stdout/stderr to the journal and mirrors them to the local
 consoles. On a physical machine the install takes over `tty1` (HDMI) and
-stops the login prompt while it runs; on a failed install the getty is
-restarted so the console does not look hung. On a serial console it writes to
+suppresses the login prompt while it runs, then leaves the final output on
+screen whether it succeeds or fails. The login prompt is only started on the
+next boot, or on demand with `Ctrl+Alt+F2`. On a serial console it writes to
 the UART the kernel is actually using (for example `ttyAMA10,115200` on a
 Pi 5, or `ttyS0` on older boards). The same output is in the journal and in
 `/var/log/iiab-deploy/firstboot.log`.

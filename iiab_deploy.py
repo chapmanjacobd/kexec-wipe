@@ -2203,15 +2203,32 @@ def install_local_payload(stage: Path, device: str) -> None:
 # Embedded remote payloads
 # ---------------------------------------------------------------------------
 
+# Keep getty off the console while the install is pending.  A
+# ConditionPathExists= drop-in means systemd never starts the getty in the
+# first place, so the boot log stays visible.  Conflicts= would not work:
+# systemd resolves it when it builds the boot transaction, before it evaluates
+# ConditionPathExists=, so it stops getty even on boots that skip the install.
+FIRSTBOOT_GETTY_DROPIN = r'''[Unit]
+# The first-boot install owns the console while this marker exists; its output
+# is the useful log.  The installer renames the marker to "attempted" as its
+# first action, and later boots do not recreate it, so getty starts normally
+# after success and after failure.
+ConditionPathExists=!/var/lib/iiab-deploy/pending
+'''
+# Only tty1 gets the VT condition: tty2..6 stay free so Ctrl+Alt+F2 gives a
+# login prompt after a failed install without covering the log on tty1.
+FIRSTBOOT_GETTY_DROPIN_UNITS = (
+    "getty@tty1.service",
+    "serial-getty@.service",
+)
+
 FIRSTBOOT_UNIT = r'''[Unit]
 Description=IIAB deploy first-boot install
 Wants=network-online.target cloud-final.service
 After=cloud-final.service network-online.target
-# Do NOT use Conflicts=getty@tty1.service here.  systemd resolves Conflicts=
-# when it builds the boot transaction, before it evaluates ConditionPathExists=,
-# so a skipped unit still stops getty on every boot: after a failed install the
-# console would show nothing but the last cloud-init message and no login
-# prompt.  The script stops getty while it runs and restarts it if it fails.
+# getty is held off the console by a condition drop-in while the install is
+# pending (see FIRSTBOOT_GETTY_DROPIN); do not add Conflicts= here for the
+# same reason.
 ConditionPathExists=!/var/lib/iiab-deploy/attempted
 ConditionPathExists=!/var/lib/iiab-deploy/done
 ConditionPathExists=!/var/lib/iiab-deploy/failed
@@ -2246,18 +2263,27 @@ CONF=/var/lib/iiab-deploy/config.env
 STATE_DIR=/var/lib/iiab-deploy
 LOG_DIR=/var/log/iiab-deploy
 mkdir -p "$STATE_DIR" "$LOG_DIR"
-touch "$STATE_DIR/attempted"
+# Claim the pending marker first.  Its absence is what allows getty to start
+# on later boots, and the rename happens before this install writes anything,
+# so a failed attempt never leaves getty disabled.
+if [ -f "$STATE_DIR/pending" ]; then
+    mv -f "$STATE_DIR/pending" "$STATE_DIR/attempted"
+else
+    : > "$STATE_DIR/attempted"
+fi
 LOG="$LOG_DIR/firstboot.log"
 
 # Show the install on the local consoles instead of a login prompt.  The
 # kernel's /dev/console is not necessarily the HDMI VT (the cmdline may point
 # it at a serial or Bluetooth UART), so collect the real console devices and
-# write to them explicitly.  on_exit restarts these gettys if the install
-# fails, so the console login comes back without a reboot.
+# write to them explicitly.  A getty that is already running (a retry after a
+# failure) is stopped, and nothing starts it again here: the final log stays on
+# the console, and getty returns on the next boot.
 CONSOLES=()
-STOPPED_GETTYS=()
+HAS_TTY1=0
 if [ -c /dev/tty1 ]; then
     CONSOLES+=(/dev/tty1)
+    HAS_TTY1=1
 fi
 for tty in $(cat /sys/class/tty/console/active 2>/dev/null || true); do
     case "$tty" in
@@ -2274,17 +2300,16 @@ for dev in "${CONSOLES[@]}"; do
         unit="serial-getty@${dev#/dev/}.service"
     fi
     systemctl stop "$unit" 2>/dev/null || true
-    STOPPED_GETTYS+=("$unit")
     printf '\033[2J\033[H' > "$dev" 2>/dev/null || true
 done
-restore_gettys() {
-    for unit in "${STOPPED_GETTYS[@]}"; do
-        systemctl start "$unit" 2>/dev/null || true
-    done
+login_hint() {
+    echo
+    if [ "$HAS_TTY1" = "1" ]; then
+        echo "Console login: Ctrl+Alt+F2 switches to tty2; this console keeps its log."
+    fi
+    echo "A login prompt returns on this console after the next boot."
 }
-# The full handler is installed once its helpers are defined.  Until then, an
-# early exit (for example a missing config.env) must still restore the console.
-trap restore_gettys EXIT
+trap login_hint EXIT
 
 # tee adds a log file that can be followed over SSH, and mirrors the install
 # to the local consoles.  tee's own stdout still goes to the journal.
@@ -2400,16 +2425,16 @@ on_exit() {
     if [ ! -f "$STATE_DIR/done" ] && [ ! -f "$STATE_DIR/failed" ]; then
         finish failed
     fi
-    # A successful install reboots, so getty only needs to come back when the
-    # install failed or the reboot could not be started.  Without this the
-    # console stays on the install output with no login prompt.
+    # Leave the log on the console instead of starting a getty over it.  The
+    # next boot starts getty normally (the pending marker is gone), and on a
+    # VT console Ctrl+Alt+F2 gets a login prompt on tty2 right away.
     if [ "$REBOOTING" != "1" ]; then
         if [ -f "$STATE_DIR/failed" ]; then
             echo
-            echo "IIAB deploy failed; console login restored. Log: $LOG"
+            echo "IIAB deploy failed. Log: $LOG"
             echo "Retry: rm -f $STATE_DIR/attempted $STATE_DIR/failed && systemctl start iiab-deploy-firstboot"
         fi
-        restore_gettys
+        login_hint
     fi
     # Report failure to systemd too: with RemainAfterExit=yes a failed deploy
     # must not leave the unit looking active/successful.
@@ -3597,6 +3622,20 @@ def make_stage(
     (payload / "etc/systemd/system/iiab-deploy-firstboot.service").write_text(
         FIRSTBOOT_UNIT, encoding="utf-8"
     )
+    # Keep the console on the boot/install log instead of a login prompt until
+    # the installer starts.  tty1 is held back by an instance drop-in so getty
+    # on tty2..6 (Ctrl+Alt+F2, and logind's autovt) still works; the serial
+    # template covers whichever UART the kernel is using.
+    for unit in FIRSTBOOT_GETTY_DROPIN_UNITS:
+        dropin = (
+            payload
+            / "etc/systemd/system"
+            / f"{unit}.d"
+            / "iiab-deploy-firstboot.conf"
+        )
+        dropin.parent.mkdir(parents=True, exist_ok=True)
+        dropin.write_text(FIRSTBOOT_GETTY_DROPIN, encoding="utf-8")
+    (payload / "var/lib/iiab-deploy/pending").write_text("", encoding="utf-8")
     firstboot = payload / "usr/local/sbin/iiab-deploy-firstboot"
     firstboot.write_text(FIRSTBOOT_SH, encoding="utf-8")
     os.chmod(firstboot, 0o755)
