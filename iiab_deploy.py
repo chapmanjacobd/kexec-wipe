@@ -2461,6 +2461,10 @@ echo "Admin Console ref: ${ADMIN_CONSOLE_REF:-default branch}"
 echo "Started:     $START"
 
 export DEBIAN_FRONTEND=noninteractive
+# apt-listchanges has no reader in a headless install.  Its pager frontend
+# also makes it read changelogs and, on first boot, populate its database in
+# the background (20s of CPU on a Pi 500).
+export APT_LISTCHANGES_FRONTEND=none
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 export HOME=/root
 
@@ -2489,16 +2493,80 @@ if ! getent hosts github.com >/dev/null 2>&1; then
     echo "WARNING: github.com is not resolvable; the install may fail"
 fi
 
+# A fresh boot can start before NTP corrects a stale saved clock.  apt then
+# rejects repository signatures that are "not live yet", so wait a few seconds
+# for the clock to catch up before touching apt.  The payload timestamp is a
+# lower bound taken from the clock at deploy time, when it was still correct.
+clock_is_plausible() {
+    now=$(date +%s)
+    payload_ts=$(stat -c %Y "$0" 2>/dev/null || echo 0)
+    if [ "$payload_ts" -gt 0 ] && [ "$now" -ge $((payload_ts - 300)) ]; then
+        return 0
+    fi
+    [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = yes ]
+}
+
+section "Waiting for the clock"
+for _ in $(seq 1 30); do
+    clock_is_plausible && break
+    sleep 1
+done
+if clock_is_plausible; then
+    echo "Clock: $(date -Is)"
+else
+    echo "WARNING: clock is still behind; apt may reject repository signatures"
+fi
+
+# Timers whose last run is older than their schedule fire during boot.  A
+# newly written image always has that problem, and their work (apt downloads,
+# man-db, plocate, fstrim, e2scrub) competes with the install for CPU and the
+# apt lock.  Stop the timers for this boot; they stay enabled for later boots.
+section "Quieting periodic maintenance"
+systemctl stop \
+    apt-daily.timer apt-daily-upgrade.timer apt-listchanges.timer \
+    man-db.timer plocate-updatedb.timer fstrim.timer e2scrub_all.timer \
+    2>/dev/null || true
+systemctl stop apt-listchanges.service 2>/dev/null || true
+
+# dpkg's man-db trigger rebuilds the whole index whenever a package is
+# installed.  The appliance does not use man pages, so make the trigger a
+# no-op before anything installs a package.
+if [ -e /var/lib/man-db/auto-update ]; then
+    echo "Disabling man-db index rebuilds"
+    rm -f /var/lib/man-db/auto-update
+fi
+
 if command -v cloud-init >/dev/null 2>&1; then
     timeout 300 cloud-init status --wait >/dev/null 2>&1 || true
 fi
 
-section "Installing base packages"
-apt-get update -y || fail "apt-get update failed"
-apt-get install -y --no-install-recommends \
-    git curl ca-certificates python3 python3-pip tmux e2fsprogs \
-    cloud-guest-utils || \
-    fail "some base packages could not be installed"
+apt_get_update() {
+    apt-get update -y && return 0
+    echo "WARNING: apt-get update failed; retrying in 5s"
+    sleep 5
+    apt-get update -y
+}
+
+# The image already contains everything in this list.  Asking apt to reinstall
+# it costs a full index update and a man-db rebuild (47s on a Pi 500), so only
+# pass apt the packages that are actually missing.
+BASE_PACKAGES="git curl ca-certificates python3 python3-pip tmux e2fsprogs cloud-guest-utils"
+MISSING_PACKAGES=()
+for pkg in $BASE_PACKAGES; do
+    if ! dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null |
+        grep -q 'install ok installed'; then
+        MISSING_PACKAGES+=("$pkg")
+    fi
+done
+
+if [ "${#MISSING_PACKAGES[@]}" -eq 0 ]; then
+    section "Base packages already installed"
+else
+    section "Installing base packages: ${MISSING_PACKAGES[*]}"
+    apt_get_update || fail "apt-get update failed"
+    apt-get install -y --no-install-recommends "${MISSING_PACKAGES[@]}" || \
+        fail "some base packages could not be installed"
+fi
 
 # An attachable read-only viewer over SSH, after tmux is installed.  The
 # install itself stays in the systemd unit, so losing SSH never interrupts it.
@@ -2622,14 +2690,47 @@ if [ -n "${PIN_IP:-}" ]; then
 fi
 grep -E '^(iiab_hostname|admin_console_install|admin_console_enabled|wan_ip|wan_netmask|wan_gateway):' /etc/iiab/local_vars.yml || true
 
-section "Installing Ansible"
-if ! scripts/ansible; then
-    if command -v ansible-playbook >/dev/null 2>&1; then
-        echo "WARNING: scripts/ansible failed but ansible-playbook exists; continuing"
-    else
-        fail "scripts/ansible failed"
-        finish failed
-        exit 1
+ansible_version_ready() {
+    required=$(
+        sed -n 's/^GOOD_VER=\([^[:space:]]*\).*/\1/p' scripts/ansible 2>/dev/null |
+            head -1
+    )
+    [ -n "$required" ] || return 1
+    current=$(ansible --version 2>/dev/null |
+        sed -n '1s/.*\[core \([0-9][0-9.]*\)\].*/\1/p')
+    [ -n "$current" ] || return 1
+    [ "$(printf '%s\n%s\n' "$required" "$current" | sort -V | head -1)" = "$required" ]
+}
+
+ansible_collections_ready() {
+    [ -f collections.yml ] || return 1
+    installed=$(ansible-galaxy collection list 2>/dev/null) || return 1
+    while IFS= read -r name; do
+        [ -n "$name" ] || continue
+        printf '%s\n' "$installed" | grep -qF "$name" || return 1
+    done < <(
+        sed -n 's/^[[:space:]]*-[[:space:]]*name:[[:space:]]*\([^[:space:]#]*\).*/\1/p' \
+            collections.yml
+    )
+}
+
+# The IIAB images already ship a suitable Ansible and the collections it
+# needs.  scripts/ansible still runs apt, rewrites the venv, and downloads all
+# collections again with --force-with-deps, which took 90s here.  Skip it when
+# the installed version and every collection in collections.yml are present.
+if command -v ansible-playbook >/dev/null 2>&1 &&
+    ansible_version_ready && ansible_collections_ready; then
+    section "Ansible and required collections already installed"
+else
+    section "Installing Ansible"
+    if ! scripts/ansible; then
+        if command -v ansible-playbook >/dev/null 2>&1; then
+            echo "WARNING: scripts/ansible failed but ansible-playbook exists; continuing"
+        else
+            fail "scripts/ansible failed"
+            finish failed
+            exit 1
+        fi
     fi
 fi
 
@@ -3523,6 +3624,19 @@ def make_tar_gz(
             fh.close()
 
 
+def mask_rpi_userconfig(payload: Path, profile: str) -> None:
+    """Mask Raspberry Pi OS's first-boot user dialog in the injected payload.
+
+    cloud-init creates the deploy user and then masks the unit, but the boot
+    transaction has already queued its start, so systemd logs a spurious
+    "Failed to start userconfig.service".  Masking it before the boot avoids
+    that message.
+    """
+    if profile != "rpi":
+        return
+    (payload / "etc/systemd/system/userconfig.service").symlink_to("/dev/null")
+
+
 def make_stage(
     *,
     args: argparse.Namespace,
@@ -3555,6 +3669,13 @@ def make_stage(
     (payload / "etc/systemd/system/cloud-init.target.wants").mkdir(parents=True)
     (payload / "usr/local/sbin").mkdir(parents=True)
     (payload / "var/lib/iiab-deploy/cloudinit").mkdir(parents=True)
+
+    # Raspberry Pi OS asks for a username/password on tty8 via
+    # userconfig.service.  cloud-init creates the deploy user earlier and then
+    # masks the unit, but by then systemd has already queued its start, so the
+    # journal shows a spurious "Failed to start userconfig.service".  Mask it
+    # before the first boot instead.
+    mask_rpi_userconfig(payload, profile)
 
     pin_ip, pin_netmask, pin_gateway, pin_dns = pin_values(
         probe, not args.no_pin_ip

@@ -11,6 +11,7 @@ unit.  Only tty1 is held back so tty2 stays available for a login prompt.
 
 import importlib.util
 import pathlib
+import tempfile
 import unittest
 
 MODULE_PATH = pathlib.Path(__file__).resolve().parents[1] / "iiab_deploy.py"
@@ -58,6 +59,73 @@ class FirstbootConsoleTest(unittest.TestCase):
             'mv -f "$STATE_DIR/pending" "$STATE_DIR/attempted"',
             IIAB_DEPLOY.FIRSTBOOT_SH,
         )
+
+
+class FirstbootStartupTest(unittest.TestCase):
+    """The first boot must not fight a stale clock or repeat image work."""
+
+    def test_installer_waits_for_a_plausible_clock_before_apt(self) -> None:
+        script = IIAB_DEPLOY.FIRSTBOOT_SH
+        self.assertLess(
+            script.index("Waiting for the clock"),
+            script.index("apt-get update"),
+        )
+
+    def test_installer_suppresses_apt_listchanges(self) -> None:
+        self.assertIn(
+            "export APT_LISTCHANGES_FRONTEND=none", IIAB_DEPLOY.FIRSTBOOT_SH
+        )
+
+    def test_installer_disables_man_db_rebuilds(self) -> None:
+        self.assertIn(
+            "rm -f /var/lib/man-db/auto-update", IIAB_DEPLOY.FIRSTBOOT_SH
+        )
+
+    def test_installer_stops_periodic_timers_for_the_install(self) -> None:
+        script = IIAB_DEPLOY.FIRSTBOOT_SH
+        for timer in (
+            "apt-daily.timer",
+            "apt-daily-upgrade.timer",
+            "apt-listchanges.timer",
+            "man-db.timer",
+            "plocate-updatedb.timer",
+            "fstrim.timer",
+            "e2scrub_all.timer",
+        ):
+            with self.subTest(timer=timer):
+                self.assertIn(timer, script)
+
+    def test_installer_skips_apt_when_base_packages_are_present(self) -> None:
+        self.assertIn(
+            'if [ "${#MISSING_PACKAGES[@]}" -eq 0 ]; then',
+            IIAB_DEPLOY.FIRSTBOOT_SH,
+        )
+
+    def test_installer_skips_ansible_when_the_image_already_has_it(self) -> None:
+        script = IIAB_DEPLOY.FIRSTBOOT_SH
+        self.assertLess(
+            script.index("Ansible and required collections already installed"),
+            script.index('section "Installing Ansible"'),
+        )
+
+
+class UserconfigMaskTest(unittest.TestCase):
+    def test_rpi_payload_masks_the_user_dialog(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            payload = pathlib.Path(tmp)
+            (payload / "etc/systemd/system").mkdir(parents=True)
+            IIAB_DEPLOY.mask_rpi_userconfig(payload, "rpi")
+            link = payload / "etc/systemd/system/userconfig.service"
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(link.readlink(), pathlib.Path("/dev/null"))
+
+    def test_non_rpi_payload_leaves_the_user_dialog_alone(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            payload = pathlib.Path(tmp)
+            (payload / "etc/systemd/system").mkdir(parents=True)
+            IIAB_DEPLOY.mask_rpi_userconfig(payload, "ubuntu")
+            link = payload / "etc/systemd/system/userconfig.service"
+            self.assertFalse(link.exists() or link.is_symlink())
 
 
 if __name__ == "__main__":
