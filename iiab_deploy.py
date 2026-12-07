@@ -1956,6 +1956,7 @@ def write_local_image(
                     f"of={device}",
                     "bs=4M",
                     "iflag=fullblock",
+                    "oflag=direct",
                     "conv=fsync",
                     "status=progress",
                 ]
