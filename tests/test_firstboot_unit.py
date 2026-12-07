@@ -43,15 +43,25 @@ class FirstbootConsoleTest(unittest.TestCase):
             IIAB_DEPLOY.FIRSTBOOT_GETTY_DROPIN,
         )
 
-    def test_tty1_is_held_back_but_other_vts_are_not(self) -> None:
+    def test_install_screens_are_held_back_but_login_vts_are_not(self) -> None:
         # A condition on getty@.service would also block tty2, removing the
         # only login prompt available right after a failed install.
-        self.assertIn(
-            "getty@tty1.service", IIAB_DEPLOY.FIRSTBOOT_GETTY_DROPIN_UNITS
-        )
-        self.assertNotIn(
-            "getty@.service", IIAB_DEPLOY.FIRSTBOOT_GETTY_DROPIN_UNITS
-        )
+        units = IIAB_DEPLOY.FIRSTBOOT_GETTY_DROPIN_UNITS
+        for unit in (
+            "getty@tty1.service",
+            "getty@tty3.service",
+            "getty@tty4.service",
+        ):
+            with self.subTest(unit=unit):
+                self.assertIn(unit, units)
+        self.assertNotIn("getty@tty2.service", units)
+        self.assertNotIn("getty@.service", units)
+
+    def test_installer_uses_a_dedicated_vt_and_pager(self) -> None:
+        script = IIAB_DEPLOY.FIRSTBOOT_SH
+        self.assertIn('INSTALL_VT="${IIAB_DEPLOY_VT:-3}"', script)
+        self.assertIn("less +F", script)
+        self.assertIn('chvt "$INSTALL_VT"', script)
 
     def test_installer_claims_the_pending_marker(self) -> None:
         # The rename must happen, or getty would stay disabled on later boots.
@@ -107,6 +117,42 @@ class FirstbootStartupTest(unittest.TestCase):
             script.index("Ansible and required collections already installed"),
             script.index('section "Installing Ansible"'),
         )
+
+
+class FirstbootRebootTest(unittest.TestCase):
+    """Only reboot when the system or the install actually asks for it."""
+
+    def test_reboot_defaults_to_auto(self) -> None:
+        args = IIAB_DEPLOY.parse_args(["host", "1"])
+        self.assertEqual(args.reboot, "auto")
+
+    def test_reboot_accepts_each_mode(self) -> None:
+        for mode in ("auto", "always", "never"):
+            with self.subTest(mode=mode):
+                args = IIAB_DEPLOY.parse_args(["host", "1", "--reboot", mode])
+                self.assertEqual(args.reboot, mode)
+
+    def test_installer_honours_the_standard_reboot_flag(self) -> None:
+        self.assertIn("/run/reboot-required", IIAB_DEPLOY.FIRSTBOOT_SH)
+
+    def test_installer_compares_firmware_links_not_the_marker(self) -> None:
+        script = IIAB_DEPLOY.FIRSTBOOT_SH
+        self.assertIn(
+            'cmp -s "$FIRMWARE_LINKS_BEFORE" "$FIRMWARE_LINKS_AFTER"', script
+        )
+
+    def test_installer_reboots_when_the_hotspot_did_not_start(self) -> None:
+        script = IIAB_DEPLOY.FIRSTBOOT_SH
+        self.assertIn("^HOSTAPD_ENABLED=True", script)
+        self.assertIn("systemctl is-active --quiet hostapd", script)
+
+    def test_payload_pins_systemd_console_to_tty1_last(self) -> None:
+        script = IIAB_DEPLOY.INITRAMFS_INIT_SH
+        self.assertIn("s/console=tty[01]([[:space:]]|$)//g", script)
+        serial = script.index("console=(ttyS|ttyAMA|serial)")
+        pin = script.index("printf ' console=tty1' >> \"$CMD\"")
+        self.assertLess(serial, pin)
+        self.assertIn("console=ttyS0,115200 console=tty1", script)
 
 
 class FirstbootStateTest(unittest.TestCase):

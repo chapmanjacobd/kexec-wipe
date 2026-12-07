@@ -2163,13 +2163,12 @@ def install_local_payload(stage: Path, device: str) -> None:
         cmdline = boot_dir / "cmdline.txt"
         if cmdline.is_file():
             text = cmdline.read_text(encoding="utf-8").strip()
-            text = text.replace("console=tty1", "console=tty0")
-            if "console=tty0" not in text:
-                text += " console=tty0"
-            # Raspberry Pi images already name their serial console (ttyAMA10
-            # on Pi 5, serial0/ttyAMA0 on older boards).  Only fall back to
-            # ttyS0 when the image has none: on a Pi 5 that UART belongs to
-            # Bluetooth and is not a usable console.
+            # The kernel uses the last console= token for /dev/console.  Remove
+            # any tty0/tty1 console, add the serial console if the image has
+            # none, then append tty1 last so systemd's boot/job status does not
+            # follow the installer to its own VT (tty3).
+            text = re.sub(r"\bconsole=tty[01]\b\s*", "", text)
+            text = re.sub(r"\s+", " ", text).strip()
             if not any(
                 token.startswith(
                     ("console=ttyS", "console=ttyAMA", "console=serial")
@@ -2177,6 +2176,7 @@ def install_local_payload(stage: Path, device: str) -> None:
                 for token in text.split()
             ):
                 text += " console=ttyS0,115200"
+            text += " console=tty1"
             cmdline.write_text(text + "\n", encoding="utf-8")
         sync_filesystem(root_dir)
         if boot_dir is not None and boot_mounted:
@@ -2215,10 +2215,14 @@ FIRSTBOOT_GETTY_DROPIN = r'''[Unit]
 # after success and after failure.
 ConditionPathExists=!/var/lib/iiab-deploy/pending
 '''
-# Only tty1 gets the VT condition: tty2..6 stay free so Ctrl+Alt+F2 gives a
-# login prompt after a failed install without covering the log on tty1.
+# Only the screens the installer uses get the VT condition: tty1 keeps
+# systemd's boot/job status, tty3 shows the install log and tty4 the pager.
+# tty2 and tty5..6 stay free, so Ctrl+Alt+F2 gives a login prompt after a
+# failed install without covering the log on tty3.
 FIRSTBOOT_GETTY_DROPIN_UNITS = (
     "getty@tty1.service",
+    "getty@tty3.service",
+    "getty@tty4.service",
     "serial-getty@.service",
 )
 
@@ -2272,18 +2276,42 @@ else
     : > "$STATE_DIR/attempted"
 fi
 LOG="$LOG_DIR/firstboot.log"
+touch "$LOG"
 
-# Show the install on the local consoles instead of a login prompt.  The
-# kernel's /dev/console is not necessarily the HDMI VT (the cmdline may point
-# it at a serial or Bluetooth UART), so collect the real console devices and
-# write to them explicitly.  A getty that is already running (a retry after a
-# failure) is stopped, and nothing starts it again here: the final log stays on
-# the console, and getty returns on the next boot.
+# The firmware role touches /tmp/.fw_modified even when nothing changed, so
+# compare the actual firmware links instead of trusting that marker.
+FIRMWARE_LINKS_BEFORE="$STATE_DIR/firmware.links.before"
+FIRMWARE_LINKS_AFTER="$STATE_DIR/firmware.links.after"
+snapshot_firmware_links() {
+    find /lib/firmware/cypress -maxdepth 1 -type l -printf '%f -> %l\n' \
+        2>/dev/null | sort > "$1" || true
+}
+snapshot_firmware_links "$FIRMWARE_LINKS_BEFORE"
+
+# Show the install on a dedicated VT instead of tty1.  The payload pins
+# /dev/console to tty1, so systemd keeps printing its boot/job status there
+# while this script owns tty3.  The next VT runs a pager over the log for
+# scrollback.  A serial console still receives both streams (they are one
+# character device); use tty1/tty3 on a local display to keep them apart.
+INSTALL_VT="${IIAB_DEPLOY_VT:-3}"
+INSTALL_TTY="/dev/tty$INSTALL_VT"
+PAGER_VT=$((INSTALL_VT + 1))
+PAGER_TTY="/dev/tty$PAGER_VT"
 CONSOLES=()
-HAS_TTY1=0
-if [ -c /dev/tty1 ]; then
+HAS_INSTALL_VT=0
+HAS_PAGER=0
+LOGIN_RESTORED=0
+
+if [ -c "$INSTALL_TTY" ]; then
+    CONSOLES+=("$INSTALL_TTY")
+    HAS_INSTALL_VT=1
+elif [ -c /dev/tty1 ]; then
+    # No spare VT: fall back to tty1 and skip the pager.
+    INSTALL_VT=1
+    INSTALL_TTY=/dev/tty1
+    PAGER_TTY=""
     CONSOLES+=(/dev/tty1)
-    HAS_TTY1=1
+    HAS_INSTALL_VT=1
 fi
 for tty in $(cat /sys/class/tty/console/active 2>/dev/null || true); do
     case "$tty" in
@@ -2293,21 +2321,56 @@ for tty in $(cat /sys/class/tty/console/active 2>/dev/null || true); do
         CONSOLES+=("/dev/$tty")
     fi
 done
+
+console_unit() {
+    case "$1" in
+        /dev/tty[0-9]*) echo "getty@${1#/dev/}.service" ;;
+        *) echo "serial-getty@${1#/dev/}.service" ;;
+    esac
+}
+
 for dev in "${CONSOLES[@]}"; do
-    if [ "$dev" = "/dev/tty1" ]; then
-        unit=getty@tty1.service
-    else
-        unit="serial-getty@${dev#/dev/}.service"
-    fi
-    systemctl stop "$unit" 2>/dev/null || true
+    systemctl stop "$(console_unit "$dev")" 2>/dev/null || true
     printf '\033[2J\033[H' > "$dev" 2>/dev/null || true
 done
+
+# Called on a successful install when no reboot is needed, so the console
+# does not stay on the install log forever.  The second of delay lets the
+# final log lines drain through tee before getty takes the screen.
+restore_console_logins() {
+    if [ "${#CONSOLES[@]}" -eq 0 ]; then
+        return
+    fi
+    for dev in "${CONSOLES[@]}"; do
+        ( sleep 1; systemctl start "$(console_unit "$dev")" ) \
+            >/dev/null 2>&1 &
+    done
+    LOGIN_RESTORED=1
+}
+
+# The install stopped these timers for this boot (a freshly written image
+# replays them all at once).  Start them again when no reboot will do it.
+restore_periodic_timers() {
+    systemctl start \
+        apt-daily.timer apt-daily-upgrade.timer \
+        man-db.timer plocate-updatedb.timer fstrim.timer e2scrub_all.timer \
+        2>/dev/null || true
+}
+
 login_hint() {
     echo
-    if [ "$HAS_TTY1" = "1" ]; then
-        echo "Console login: Ctrl+Alt+F2 switches to tty2; this console keeps its log."
+    if [ "$HAS_INSTALL_VT" = "1" ]; then
+        echo "Install log: tty$INSTALL_VT; login: Ctrl+Alt+F2 (tty2)."
+        echo "systemd boot/job status stays on tty1 (Ctrl+Alt+F1)."
+        if [ "$HAS_PAGER" = "1" ]; then
+            echo "Scrollback: Ctrl+Alt+F$PAGER_VT (less +F on the log)."
+        fi
     fi
-    echo "A login prompt returns on this console after the next boot."
+    if [ "$LOGIN_RESTORED" = "1" ]; then
+        echo "A login prompt is active on tty$INSTALL_VT."
+    else
+        echo "A login prompt returns on this console after the next boot."
+    fi
 }
 trap login_hint EXIT
 
@@ -2323,6 +2386,20 @@ elif command -v stdbuf >/dev/null 2>&1; then
     exec > >(stdbuf -oL -eL tee -a "$LOG") 2>&1
 else
     exec > >(tee -a "$LOG") 2>&1
+fi
+
+# Paging the live install through a pipe would let a quit in less tear down
+# the install with SIGPIPE.  Follow the log file from a separate VT instead:
+# the install keeps running even if the pager exits, and less keeps scrollback.
+if [ "$HAS_INSTALL_VT" = "1" ] && [ -n "$PAGER_TTY" ] && [ -c "$PAGER_TTY" ] &&
+    command -v less >/dev/null 2>&1 && command -v setsid >/dev/null 2>&1; then
+    systemctl stop "$(console_unit "$PAGER_TTY")" 2>/dev/null || true
+    printf '\033[2J\033[H' > "$PAGER_TTY" 2>/dev/null || true
+    setsid sh -c 'exec less +F "$1" <"$2" >"$2" 2>&1' _ "$LOG" "$PAGER_TTY" &
+    HAS_PAGER=1
+fi
+if [ "$HAS_INSTALL_VT" = "1" ] && command -v chvt >/dev/null 2>&1; then
+    chvt "$INSTALL_VT" 2>/dev/null || true
 fi
 
 if [ ! -f "$CONF" ]; then
@@ -2342,6 +2419,8 @@ RESULT="$STATE_DIR/result.json"
 STATE_FILE=""
 FAILED=0
 REBOOTING=0
+REBOOT_STATUS=""
+REBOOT_REASON=""
 
 section() { echo; echo "===== IIAB_DEPLOY: $* ====="; }
 
@@ -2359,6 +2438,7 @@ write_result() {
     export ADMIN_CONSOLE_REF ADMIN_CONSOLE_REFS INSTALL_RC
     export ADMIN_CONSOLE_RC
     export ROLES_RC MODULE_RC LOG FAILED STATE_FILE
+    export REBOOT_STATUS REBOOT_REASON
     python3 - "$RESULT" <<'PY' || true
 import json, os, sys
 
@@ -2401,6 +2481,8 @@ data = {
     "module_tests_rc": as_int("MODULE_RC"),
     "log": os.environ.get("LOG"),
     "state_file": os.environ.get("STATE_FILE", ""),
+    "reboot": os.environ.get("REBOOT_STATUS", ""),
+    "reboot_reason": os.environ.get("REBOOT_REASON", ""),
 }
 with open(sys.argv[1], "w") as fh:
     json.dump(data, fh, indent=2, sort_keys=True)
@@ -2425,10 +2507,10 @@ on_exit() {
     if [ ! -f "$STATE_DIR/done" ] && [ ! -f "$STATE_DIR/failed" ]; then
         finish failed
     fi
-    # Leave the log on the console instead of starting a getty over it.  The
-    # next boot starts getty normally (the pending marker is gone), and on a
-    # VT console Ctrl+Alt+F2 gets a login prompt on tty2 right away.
+    # A reboot starts the periodic timers again; without one, do it here.
+    # On failure the log stays on tty3, and Ctrl+Alt+F2 gives a login prompt.
     if [ "$REBOOTING" != "1" ]; then
+        restore_periodic_timers
         if [ -f "$STATE_DIR/failed" ]; then
             echo
             echo "IIAB deploy failed. Log: $LOG"
@@ -2882,22 +2964,74 @@ if command -v iiab-summary >/dev/null 2>&1; then
     iiab-summary || true
 fi
 
-if [ "$FAILED" -eq 0 ]; then
+if [ "$FAILED" -ne 0 ]; then
+    finish failed
+else
+    # Let the firmware check settle its top-level links before comparing, so a
+    # link it changes asynchronously is still attributed to this install.
+    systemctl start iiab-check-firmware.service 2>/dev/null || true
+    snapshot_firmware_links "$FIRMWARE_LINKS_AFTER"
+    reboot_reason() {
+        if [ -f /run/reboot-required ] || [ -f /var/run/reboot-required ]; then
+            echo "/run/reboot-required"
+            return 0
+        fi
+        if ! cmp -s "$FIRMWARE_LINKS_BEFORE" "$FIRMWARE_LINKS_AFTER"; then
+            echo "Wi-Fi firmware links changed"
+            return 0
+        fi
+        if grep -q '^HOSTAPD_ENABLED=True' /etc/iiab/iiab.env 2>/dev/null &&
+            ! systemctl is-active --quiet hostapd; then
+            echo "hostapd (Wi-Fi hotspot) is not active"
+            return 0
+        fi
+        return 1
+    }
+
+    case "${INSTALL_REBOOT:-auto}" in
+        always)
+            REBOOT_STATUS="rebooting"
+            REBOOT_REASON="--reboot=always"
+            ;;
+        never)
+            if reason=$(reboot_reason); then
+                REBOOT_STATUS="skipped"
+                REBOOT_REASON="$reason"
+                echo "Reboot recommended ($reason), but --reboot=never was requested"
+            else
+                REBOOT_STATUS="not-needed"
+            fi
+            ;;
+        *)
+            if reason=$(reboot_reason); then
+                REBOOT_STATUS="rebooting"
+                REBOOT_REASON="$reason"
+            else
+                REBOOT_STATUS="not-needed"
+            fi
+            ;;
+    esac
+
     finish success
-    echo "Rebooting to activate installed services"
-    if command -v systemctl >/dev/null 2>&1; then
-        if systemctl reboot; then
+    if [ "$REBOOT_STATUS" = "rebooting" ]; then
+        echo "Rebooting to activate changes: $REBOOT_REASON"
+        if command -v systemctl >/dev/null 2>&1; then
+            if systemctl reboot; then
+                REBOOTING=1
+            else
+                echo "WARNING: automatic reboot failed; reboot the target manually"
+                REBOOT_STATUS="failed"
+            fi
+        elif reboot; then
             REBOOTING=1
         else
             echo "WARNING: automatic reboot failed; reboot the target manually"
+            REBOOT_STATUS="failed"
         fi
-    elif reboot; then
-        REBOOTING=1
     else
-        echo "WARNING: automatic reboot failed; reboot the target manually"
+        echo "No reboot required; leaving the installed services running."
+        restore_console_logins
     fi
-else
-    finish failed
 fi
 '''
 
@@ -3509,22 +3643,30 @@ elif [ -f /newroot/boot/cmdline.txt ]; then
     CMD=/newroot/boot/cmdline.txt
 fi
 if [ -n "$CMD" ]; then
-    sed -i 's/console=tty1/console=tty0/g' "$CMD" 2>/dev/null || true
-    grep -q 'console=tty0' "$CMD" || sed -i 's/$/ console=tty0/' "$CMD"
+    # The kernel uses the last console= token for /dev/console.  Remove any
+    # tty0/tty1 console, ensure the serial console is present, then append
+    # tty1 last.  systemd's status must stay on tty1, not follow the installer
+    # to its log VT (tty3).
+    sed -i -E 's/console=tty[01]([[:space:]]|$)//g' "$CMD" 2>/dev/null || true
+    sed -i -E 's/[[:space:]]+/ /g; s/^ //; s/ $//' "$CMD" 2>/dev/null || true
     # Keep the image's serial console when it has one (ttyAMA10 on Pi 5);
     # ttyS0 is Bluetooth on that board, not a console.
     grep -qE 'console=(ttyS|ttyAMA|serial)' "$CMD" || \
-        sed -i 's/$/ console=ttyS0,115200/' "$CMD"
+        printf ' console=ttyS0,115200' >> "$CMD"
+    printf ' console=tty1' >> "$CMD"
 fi
 if [ -f /newroot/etc/default/grub ]; then
-    grep -q 'console=tty0' /newroot/etc/default/grub || \
-        sed -i 's/^GRUB_CMDLINE_LINUX_DEFAULT="\(.*\)"/GRUB_CMDLINE_LINUX_DEFAULT="\1 console=tty0 console=ttyS0,115200"/' \
+    grep -qE 'console=(ttyS|ttyAMA|serial)' /newroot/etc/default/grub || \
+        sed -i 's/^GRUB_CMDLINE_LINUX_DEFAULT="\(.*\)"/GRUB_CMDLINE_LINUX_DEFAULT="\1 console=ttyS0,115200"/' \
+        /newroot/etc/default/grub 2>/dev/null || true
+    grep -q 'console=tty1' /newroot/etc/default/grub || \
+        sed -i 's/^GRUB_CMDLINE_LINUX_DEFAULT="\(.*\)"/GRUB_CMDLINE_LINUX_DEFAULT="\1 console=tty1"/' \
         /newroot/etc/default/grub 2>/dev/null || true
 fi
 for f in /newroot/boot/grub/grub.cfg /newroot/boot/efi/EFI/*/grub.cfg; do
     [ -f "$f" ] || continue
-    grep -q 'console=tty0' "$f" && continue
-    sed -i -E '/^[[:space:]]*linux(e?fi)?[[:space:]]/ s/$/ console=tty0 console=ttyS0,115200/' "$f" 2>/dev/null || true
+    grep -q 'console=tty1' "$f" && continue
+    sed -i -E '/^[[:space:]]*linux(e?fi)?[[:space:]]/ s/$/ console=tty1/' "$f" 2>/dev/null || true
 done
 
 sync
@@ -3549,7 +3691,7 @@ if [ -n "$K" ] && [ -n "$I" ] && [ -n "$UUID" ] && \
    command -v kexec >/dev/null 2>&1; then
     LOG "kexec into new kernel $K"
     if kexec -l "$K" --initrd="$I" \
-        --command-line="root=UUID=$UUID ro quiet console=tty0 console=ttyS0,115200" \
+        --command-line="root=UUID=$UUID ro quiet console=ttyS0,115200 console=tty1" \
         2>/dev/null; then
         umount "$BOOT_MOUNT" 2>/dev/null || true
         umount /newroot 2>/dev/null || true
@@ -3729,6 +3871,7 @@ def make_stage(
         "PIN_GATEWAY": pin_gateway,
         "PIN_DNS": pin_dns,
         "FINAL_REBOOT": final_reboot,
+        "INSTALL_REBOOT": args.reboot,
         "MEM_MB": str(probe.get("MEM_MB", "")),
         "FREE_MB": str(probe.get("FREE_MB", "")),
         "POST_USER": post_user,
@@ -3744,9 +3887,10 @@ def make_stage(
         FIRSTBOOT_UNIT, encoding="utf-8"
     )
     # Keep the console on the boot/install log instead of a login prompt until
-    # the installer starts.  tty1 is held back by an instance drop-in so getty
-    # on tty2..6 (Ctrl+Alt+F2, and logind's autovt) still works; the serial
-    # template covers whichever UART the kernel is using.
+    # the installer starts.  The installer uses tty3 for its log and tty4 for a
+    # pager; tty1 is reserved for systemd's status.  Instance drop-ins stop
+    # getty on those screens, while tty2 and tty5..6 (Ctrl+Alt+F2) still work;
+    # the serial template covers whichever UART the kernel is using.
     for unit in FIRSTBOOT_GETTY_DROPIN_UNITS:
         dropin = (
             payload
@@ -4308,6 +4452,10 @@ def print_result(result: dict[str, Any] | None, remote: Remote) -> None:
         )
         print(f"  roles:        {result.get('roles_rc')}")
         print(f"  modules:      {result.get('module_tests_rc')}")
+        reboot = result.get("reboot")
+        if reboot:
+            reason = result.get("reboot_reason") or ""
+            print(f"  reboot:       {reboot}" + (f" ({reason})" if reason else ""))
         print(f"  Log:          {result.get('log', '')}")
         if result.get("state_file"):
             print(f"  State file:   {result['state_file']}")
@@ -4762,6 +4910,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--skip-rpi-upgrade",
         action="store_true",
         help="skip apt full-upgrade on the new Raspberry Pi OS",
+    )
+    p.add_argument(
+        "--reboot",
+        choices=("auto", "always", "never"),
+        default="auto",
+        help=(
+            "reboot after a successful install.  auto reboots only when the "
+            "system asks for it (/run/reboot-required) or when the install "
+            "changed Wi-Fi firmware links; always keeps the old behaviour; "
+            "never leaves the installed services running (default: auto)"
+        ),
     )
     p.add_argument(
         "--ip",

@@ -299,14 +299,15 @@ console remains the reliable fallback.
 The injected unit is `iiab-deploy-firstboot.service`. On first boot it:
 
 1. Waits for network and cloud-init.
-2. Installs base packages, grows the root partition/filesystem, and on
-   Raspberry Pi OS optionally runs `apt full-upgrade` (`--skip-rpi-upgrade`
-   disables that).
+2. Installs any missing base packages, grows the root partition/filesystem,
+   and on Raspberry Pi OS optionally runs `apt full-upgrade`
+   (`--skip-rpi-upgrade` disables that).
 3. Clones the PR repository and checks out the merge ref (or head ref/SHA).
 4. Copies `vars/local_vars_tiny.yml` to `/etc/iiab/local_vars.yml`, sets
    `iiab_hostname`, the pinned WAN values, and `rpi_image` on Raspberry Pi.
-5. Runs `scripts/ansible` and `./iiab-install` (default `--risky`; use
-   `--install-args ''` for strict mode).
+5. Runs `scripts/ansible` (unless the image already has a suitable Ansible
+   and every collection in `collections.yml`) and `./iiab-install` (default
+   `--risky`; use `--install-args ''` for strict mode).
 6. Clones and installs IIAB's separate Admin Console repository by default.
    Use `--no-admin-console` to skip it, or `--admin-console-pr 677` to
    install a specific Admin Console pull request instead of its default
@@ -318,8 +319,12 @@ The injected unit is `iiab-deploy-firstboot.service`. On first boot it:
    known profile; a deploy layers the tiny profile on top of an arbitrary
    image whose already-installed apps cannot be uninstalled.
 8. Writes `result.json` and a `done` or `failed` marker.
-9. Reboots after a successful install so newly installed services, including
-   the IIAB Wi-Fi hotspot, activate.
+9. Reboots only when the system asks for it (`/run/reboot-required`), when
+   the install changed Wi-Fi firmware links, or when the configured Wi-Fi
+   hotspot (`hostapd`) is not running. Use `--reboot always` for the old
+   unconditional behaviour, or `--reboot never` to leave the installed
+   services running even when a reboot is recommended. `result.json` records
+   the decision in `reboot` and `reboot_reason`.
 
 Logs and state are under:
 
@@ -331,13 +336,13 @@ Logs and state are under:
 /var/lib/iiab-deploy/{pending,attempted,done,failed}
 ```
 
-While `/var/lib/iiab-deploy/pending` exists, a systemd drop-in keeps
-`getty@tty1` and the serial getty from starting, so the console shows the boot
-log instead of a login prompt. The installer renames `pending` to `attempted`
-as its first action, so the marker never survives an attempt.
+While `/var/lib/iiab-deploy/pending` exists, systemd drop-ins keep `tty1`
+(reserved for systemd's boot/job status), `tty3` (the install log) and `tty4`
+(the pager) from starting a getty. The installer renames `pending` to
+`attempted` as its first action, so the marker never survives an attempt.
 
 The unit does not retry automatically after a failed attempt. It writes
-`failed` and leaves the install log on the console instead of starting a getty
+`failed` and leaves the install log on `tty3` instead of starting a getty
 over it. Later boots also come up normally: the unit is skipped by its
 `ConditionPathExists=` checks, and getty starts because `pending` is gone. On a
 VT console, press `Ctrl+Alt+F2` right away for a login prompt on `tty2`; on a
@@ -347,14 +352,21 @@ serial console, log in over SSH or reboot. To retry, remove
 
 ## Watching the install
 
-The unit sends stdout/stderr to the journal and mirrors them to the local
-consoles. On a physical machine the install takes over `tty1` (HDMI) and
-suppresses the login prompt while it runs, then leaves the final output on
-screen whether it succeeds or fails. The login prompt is only started on the
-next boot, or on demand with `Ctrl+Alt+F2`. On a serial console it writes to
-the UART the kernel is actually using (for example `ttyAMA10,115200` on a
-Pi 5, or `ttyS0` on older boards). The same output is in the journal and in
-`/var/log/iiab-deploy/firstboot.log`.
+The unit sends stdout/stderr to the journal and mirrors them to a dedicated
+install VT. The payload pins `/dev/console` to `tty1`, so systemd's boot and
+job status (including `apt-daily.service` progress) stays on `tty1` while the
+install log owns `tty3`. A `less +F` pager follows the log on `tty4`, giving
+scrollback without piping the install through the pager (quitting a pipe would
+send `SIGPIPE` to the installer). Use:
+
+- `Ctrl+Alt+F1` for systemd status
+- `Ctrl+Alt+F3` for the live install log
+- `Ctrl+Alt+F4` for the scrollable pager
+- `Ctrl+Alt+F2` for a login prompt (also `tty5`/`tty6`)
+
+On a serial console both streams share the UART (they are one character
+device), so status and log lines still interleave there. The same output is in
+the journal and in `/var/log/iiab-deploy/firstboot.log`.
 
 The first boot also starts a read-only `tmux`, `screen`, or `abduco` session
 when one is available. It runs as root, so attach with `sudo`:
