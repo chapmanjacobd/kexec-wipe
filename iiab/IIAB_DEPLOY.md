@@ -311,7 +311,8 @@ The injected unit is `iiab-deploy-firstboot.service`. On first boot it:
    RasPiOS 13 images already run zram, so their vendor sizing is left alone.
 3. Clones the PR repository and checks out the merge ref (or head ref/SHA).
 4. Copies `vars/local_vars_tiny.yml` to `/etc/iiab/local_vars.yml`, sets
-   `iiab_hostname`, the pinned WAN values, and `rpi_image` on Raspberry Pi.
+   `iiab_hostname` and the pinned WAN values. It does not set `rpi_image`:
+   that is an IIAB image-build flag, and a deploy runs on real hardware.
 5. Runs `scripts/ansible` (unless the image already has a suitable Ansible
    and every collection in `collections.yml`) and `./iiab-install` (default
    `--risky`; use `--install-args ''` for strict mode).

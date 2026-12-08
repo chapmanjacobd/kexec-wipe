@@ -530,13 +530,6 @@ else
     set_iiab_var admin_console_install False
     set_iiab_var admin_console_enabled False
 fi
-if [ "$PROFILE" = "rpi" ]; then
-    if grep -qE '^rpi_image:' /etc/iiab/local_vars.yml; then
-        sed -i -E 's|^rpi_image:.*|rpi_image: True|' /etc/iiab/local_vars.yml
-    else
-        echo 'rpi_image: True' >> /etc/iiab/local_vars.yml
-    fi
-fi
 if [ -n "${PIN_IP:-}" ]; then
     sed -i "s|^wan_ip:.*|wan_ip: $PIN_IP|" /etc/iiab/local_vars.yml
     [ -n "${PIN_NETMASK:-}" ] && sed -i "s|^wan_netmask:.*|wan_netmask: $PIN_NETMASK|" /etc/iiab/local_vars.yml

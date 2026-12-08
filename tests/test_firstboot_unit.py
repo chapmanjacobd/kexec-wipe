@@ -121,6 +121,16 @@ class FirstbootStartupTest(unittest.TestCase):
         )
 
 
+class FirstbootLocalVarsTest(unittest.TestCase):
+    """rpi_image is an image-build flag, not a deploy flag."""
+
+    def test_firstboot_does_not_enable_the_image_build_flag(self) -> None:
+        # IIAB treats rpi_image as an image build: it fakes hardware detection
+        # and skips runtime network restarts.  A deploy runs on real hardware,
+        # so setting it here leaves the hotspot and Wi-Fi unblock tasks off.
+        self.assertNotIn("rpi_image: True", IIAB_DEPLOY.FIRSTBOOT_SH)
+
+
 class FirstbootRebootTest(unittest.TestCase):
     """Only reboot when the system or the install actually asks for it."""
 
