@@ -1390,6 +1390,33 @@ def _strip_ipv4_static(cfg: dict[str, Any]) -> bool:
     return changed
 
 
+def _parse_network_config(
+    text: str, *, require_wrapped_version: bool
+) -> tuple[Any, dict[str, Any]]:
+    yaml = _load_yaml()
+    if yaml is None:
+        return None, {}
+    try:
+        data = yaml.safe_load(text) or {}
+    except Exception as e:
+        die(f"failed to parse network-config as YAML: {e}")
+    if not isinstance(data, dict):
+        die("network-config must be a YAML mapping")
+
+    if isinstance(data.get("network"), dict):
+        outer = data
+        data = dict(outer["network"])
+        extra = sorted(set(outer) - {"network"})
+        if extra:
+            warn(
+                "network-config: ignoring top-level keys outside network: "
+                + ", ".join(extra)
+            )
+        if require_wrapped_version and "version" not in data:
+            die("network-config: the network: mapping has no version")
+    return yaml, data
+
+
 def rewrite_network_config(
     text: str,
     probe: dict[str, Any],
@@ -1429,25 +1456,9 @@ def rewrite_network_config(
             notes.append("target has no WiFi NIC; review/remove the wifis section")
         return out, notes
 
-    try:
-        data = yaml.safe_load(text) or {}
-    except Exception as e:
-        die(f"failed to parse network-config as YAML: {e}")
-    if not isinstance(data, dict):
-        die("network-config must be a YAML mapping")
-
-    wrapped = isinstance(data.get("network"), dict)
-    if wrapped:
-        outer = data
-        data = dict(outer["network"])
-        extra = sorted(set(outer) - {"network"})
-        if extra:
-            warn(
-                "network-config: ignoring top-level keys outside network: "
-                + ", ".join(extra)
-            )
-        if "version" not in data:
-            die("network-config: the network: mapping has no version")
+    yaml, data = _parse_network_config(
+        text, require_wrapped_version=True
+    )
 
     version = data.get("version")
     if version is not None and version != 2:
@@ -1598,24 +1609,11 @@ def rewrite_network_config(
 
 def normalize_local_network_config(text: str) -> str:
     """Normalize a local NoCloud config without renaming its interfaces."""
-    yaml = _load_yaml()
+    yaml, data = _parse_network_config(
+        text, require_wrapped_version=False
+    )
     if yaml is None:
         return text
-    try:
-        data = yaml.safe_load(text) or {}
-    except Exception as e:
-        die(f"failed to parse network-config as YAML: {e}")
-    if not isinstance(data, dict):
-        die("network-config must be a YAML mapping")
-    if isinstance(data.get("network"), dict):
-        outer = data
-        data = dict(outer["network"])
-        extra = sorted(set(outer) - {"network"})
-        if extra:
-            warn(
-                "network-config: ignoring top-level keys outside network: "
-                + ", ".join(extra)
-            )
     version = data.get("version")
     if version is not None and version != 2:
         die(
@@ -4606,6 +4604,28 @@ def valid_hostname(name: str) -> bool:
     return bool(re.fullmatch(rf"{label}(?:\.{label})*", name))
 
 
+def resolve_roles(
+    requested: str | None, auto_roles: list[str]
+) -> tuple[list[str], bool]:
+    """Return validated, deduplicated roles and whether they were overridden."""
+    if requested is not None:
+        raw_roles = [role for role in re.split(r"[\s,]+", requested) if role]
+        roles_override = True
+    else:
+        raw_roles = auto_roles
+        roles_override = False
+
+    roles: list[str] = []
+    seen: set[str] = set()
+    for role in raw_roles:
+        if not re.match(r"^[A-Za-z0-9_.-]+$", role) or ".." in role:
+            die(f"invalid role name: {role!r}")
+        if role not in seen:
+            seen.add(role)
+            roles.append(role)
+    return roles, roles_override
+
+
 def run_local_mode(args: argparse.Namespace) -> int:
     if args.netburn:
         die("--netburn cannot be combined with --local-device")
@@ -4668,20 +4688,7 @@ def run_local_mode(args: argparse.Namespace) -> int:
         f"local-hostname: {hostname}\n"
     )
 
-    if args.roles is not None:
-        raw_roles = [r for r in re.split(r"[\s,]+", args.roles) if r]
-        roles_override = True
-    else:
-        raw_roles = list(pr.auto_roles)
-        roles_override = False
-    roles: list[str] = []
-    seen: set[str] = set()
-    for role in raw_roles:
-        if not re.match(r"^[A-Za-z0-9_.-]+$", role) or ".." in role:
-            die(f"invalid role name: {role!r}")
-        if role not in seen:
-            seen.add(role)
-            roles.append(role)
+    roles, roles_override = resolve_roles(args.roles, pr.auto_roles)
 
     print_local_plan(
         device=device,
@@ -5146,20 +5153,7 @@ def main(argv: list[str] | None = None) -> int:
             f"local-hostname: {hostname}\n"
         )
 
-        if args.roles is not None:
-            raw_roles = [r for r in re.split(r"[\s,]+", args.roles) if r]
-            roles_override = True
-        else:
-            raw_roles = list(pr.auto_roles)
-            roles_override = False
-        roles: list[str] = []
-        seen: set[str] = set()
-        for role in raw_roles:
-            if not re.match(r"^[A-Za-z0-9_.-]+$", role) or ".." in role:
-                die(f"invalid role name: {role!r}")
-            if role not in seen:
-                seen.add(role)
-                roles.append(role)
+        roles, roles_override = resolve_roles(args.roles, pr.auto_roles)
 
         pin_ip, _, _, _ = pin_values(probe, not args.no_pin_ip)
 
