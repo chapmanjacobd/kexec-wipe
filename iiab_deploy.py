@@ -379,6 +379,23 @@ def ssh_run(
     return p
 
 
+def ssh_run_with_sudo(
+    remote: Remote, script: str, *, timeout: float
+) -> subprocess.CompletedProcess:
+    """Run as the login user, retrying with passwordless sudo on failure."""
+    p = ssh_run(remote, script, check=False, timeout=timeout, insecure=True)
+    if p.returncode != 0:
+        p = ssh_run(
+            remote,
+            script,
+            sudo=True,
+            check=False,
+            timeout=timeout,
+            insecure=True,
+        )
+    return p
+
+
 # ---------------------------------------------------------------------------
 # Probe
 # ---------------------------------------------------------------------------
@@ -4270,16 +4287,7 @@ systemctl start --no-block iiab-deploy-firstboot.service
 exit 0
 """
     for cand in candidates:
-        p = ssh_run(cand, start_script, check=False, timeout=30, insecure=True)
-        if p.returncode != 0:
-            p = ssh_run(
-                cand,
-                start_script,
-                sudo=True,
-                check=False,
-                timeout=30,
-                insecure=True,
-            )
+        p = ssh_run_with_sudo(cand, start_script, timeout=30)
         if p.returncode == 0:
             active = cand
             break
@@ -4299,34 +4307,12 @@ echo {marker}_STATUS
 [ -f {STATE_DIR}/failed ] && echo failed
 exit 0
 """
-        p = ssh_run(
-            active, script, check=False, timeout=45, insecure=True
-        )
-        if p.returncode != 0:
-            p = ssh_run(
-                active,
-                script,
-                sudo=True,
-                check=False,
-                timeout=45,
-                insecure=True,
-            )
+        p = ssh_run_with_sudo(active, script, timeout=45)
         if p.returncode != 0:
             for cand in candidates:
                 if cand.target == active.target:
                     continue
-                p = ssh_run(
-                    cand, script, check=False, timeout=20, insecure=True
-                )
-                if p.returncode != 0:
-                    p = ssh_run(
-                        cand,
-                        script,
-                        sudo=True,
-                        check=False,
-                        timeout=20,
-                        insecure=True,
-                    )
+                p = ssh_run_with_sudo(cand, script, timeout=20)
                 if p.returncode == 0:
                     log(f"following the install on {cand.target}")
                     active = cand
@@ -4346,10 +4332,7 @@ exit 0
                     size = int(size_lines[0]) if size_lines else 0
                 except ValueError:
                     size = 0
-                if size < offset:
-                    offset = 0
-                else:
-                    offset = size
+                offset = 0 if size < offset else size
                 status = status_text.strip()
                 if "done" in status or "failed" in status:
                     done = True
