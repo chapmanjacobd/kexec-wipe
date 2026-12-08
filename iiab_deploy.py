@@ -4428,6 +4428,19 @@ def format_bytes(value: Any) -> str:
     return f"{n:.1f} TiB"
 
 
+def device_confirm_token(device: str, disk_info: dict[str, Any]) -> str:
+    """Return the short "<name> <size>" phrase an operator must retype."""
+    name = Path(device).name
+    try:
+        size = int(disk_info.get("SIZE", ""))
+    except (TypeError, ValueError):
+        die(f"could not determine the size of {device}; refusing to confirm")
+    for unit, scale in (("t", 1024**4), ("g", 1024**3), ("m", 1024**2)):
+        if size >= scale:
+            return f"{name} {round(size / scale)}{unit}"
+    return f"{name} {size}b"
+
+
 def print_plan(
     *,
     remote: Remote,
@@ -4679,9 +4692,8 @@ def run_local_mode(args: argparse.Namespace) -> int:
         admin_console_refs=admin_console_refs,
         post_user=post_user,
     )
-    confirm_target(
-        args, device, f"Type the target device path ({device}) to confirm: "
-    )
+    token = device_confirm_token(device, disk_info)
+    confirm_target(args, token, f"Type '{token}' to confirm: ")
 
     stage: Path | None = None
     try:
