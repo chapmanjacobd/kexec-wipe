@@ -63,10 +63,11 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Iterator, NoReturn
+from typing import Any, NoReturn
 
 DEFAULT_REPO = "iiab/iiab"
 DEFAULT_ADMIN_CONSOLE_REPO = "iiab/iiab-admin-console"
@@ -164,6 +165,7 @@ def run(
             capture_output=capture,
             timeout=timeout,
             env=env,
+            check=False,
         )
     except FileNotFoundError:
         die(f"command not found: {cmd[0]}")
@@ -360,6 +362,7 @@ def ssh_run(
             text=True,
             capture_output=True,
             timeout=timeout,
+            check=False,
         )
     except subprocess.TimeoutExpired:
         if check:
@@ -1218,11 +1221,12 @@ def parse_post_user(user_data: str, profile: str) -> str:
             data = yaml.safe_load(user_data) or {}
             users = data.get("users") or []
             for user in users:
-                if isinstance(user, dict) and user.get("name"):
-                    # "default" is cloud-init's reserved placeholder, not a
-                    # real login name.
-                    if str(user["name"]) != "default":
-                        return str(user["name"])
+                if (
+                    isinstance(user, dict)
+                    and user.get("name")
+                    and str(user["name"]) != "default"
+                ):
+                    return str(user["name"])
         except Exception:
             pass
     m = re.search(
@@ -1302,7 +1306,7 @@ def primary_interface(probe: dict[str, Any]) -> str:
     if eth:
         return eth[0]
     if wifi:
-        return sorted(wifi)[0]
+        return min(wifi)
     return ""
 
 
@@ -1459,7 +1463,7 @@ def rewrite_network_config(
             out = re.sub(r"(?m)^(\s*)eth0:", rf"\1{eth[0]}:", out)
         if wifi:
             out = re.sub(
-                r"(?m)^(\s*)wlan0:", rf"\1{sorted(wifi)[0]}:", out
+                r"(?m)^(\s*)wlan0:", rf"\1{min(wifi)}:", out
             )
         elif "wifis:" in out:
             notes.append("target has no WiFi NIC; review/remove the wifis section")
@@ -3994,6 +3998,7 @@ def upload_stage(remote: Remote, stage: Path) -> None:
         ssh_base(remote) + [tar_cmd],
         input=buf.getvalue(),
         capture_output=True,
+        check=False,
     )
     if p.returncode != 0:
         die(
