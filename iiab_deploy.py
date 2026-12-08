@@ -1703,6 +1703,27 @@ def _device_mounts(device: str) -> list[tuple[str, str]]:
     return mounts
 
 
+def _unmount_device(device: str) -> None:
+    for _, mountpoint in _device_mounts(device):
+        run(
+            ["umount", mountpoint],
+            check=False,
+            timeout=30,
+            die_on_timeout=False,
+        )
+
+
+def _refresh_partitions(device: str) -> None:
+    run(
+        _local_privileged_command(["blockdev", "--rereadpt", device]),
+        check=False,
+        timeout=30,
+        die_on_timeout=False,
+    )
+    if shutil.which("udevadm"):
+        run(["udevadm", "settle"], check=False, timeout=30, die_on_timeout=False)
+
+
 def _root_disk_paths() -> set[str] | None:
     source = run(
         ["findmnt", "-n", "-o", "SOURCE", "/"],
@@ -2037,14 +2058,7 @@ def write_local_image(
     # dd already flushed the image: oflag=direct bypasses the page cache and
     # conv=fsync issues the device cache flush.  A system-wide sync here would
     # only wait for unrelated filesystems on the host.
-    run(
-        _local_privileged_command(["blockdev", "--rereadpt", device]),
-        check=False,
-        timeout=30,
-        die_on_timeout=False,
-    )
-    if shutil.which("udevadm"):
-        run(["udevadm", "settle"], check=False, timeout=30, die_on_timeout=False)
+    _refresh_partitions(device)
 
 
 def install_local_payload(stage: Path, device: str) -> None:
@@ -2064,18 +2078,9 @@ def install_local_payload(stage: Path, device: str) -> None:
         )
         return
 
-    for part, mountpoint in _device_mounts(device):
-        run(["umount", mountpoint], check=False, timeout=30, die_on_timeout=False)
-    run(
-        ["blockdev", "--rereadpt", device],
-        check=False,
-        timeout=30,
-        die_on_timeout=False,
-    )
-    if shutil.which("udevadm"):
-        run(["udevadm", "settle"], check=False, timeout=30, die_on_timeout=False)
-    for part, mountpoint in _device_mounts(device):
-        run(["umount", mountpoint], check=False, timeout=30, die_on_timeout=False)
+    _unmount_device(device)
+    _refresh_partitions(device)
+    _unmount_device(device)
 
     partitions = _local_partitions(device)
     root_part = ""
@@ -4628,8 +4633,6 @@ def run_local_mode(args: argparse.Namespace) -> int:
         die("--netburn cannot be combined with --local-device")
     if args.ip or args.gateway or args.dns:
         die("--ip, --gateway, and --dns require an SSH target")
-    if not args.image:
-        die("--image is required with --local-device")
     device, disk_info = validate_local_device(args.local_device)
     remote_image = is_remote_image(args.image)
     if remote_image:
@@ -5208,16 +5211,19 @@ def main(argv: list[str] | None = None) -> int:
                     "have lost the network or already rebooted"
                 )
 
-        hosts: list[str] = []
-        for candidate in (
-            pin_ip,
-            remote.host,
-            f"{hostname}.local",
-            hostname,
-            "10.10.10.10",
-        ):
-            if candidate and candidate not in hosts:
-                hosts.append(candidate)
+        hosts = list(
+            dict.fromkeys(
+                candidate
+                for candidate in (
+                    pin_ip,
+                    remote.host,
+                    f"{hostname}.local",
+                    hostname,
+                    "10.10.10.10",
+                )
+                if candidate
+            )
+        )
         # The reimaged system uses the image's default SSH port, so also try
         # 22 when the old system was reached on a custom port.
         old_port = remote.port or DEFAULT_SSH_PORT
