@@ -658,10 +658,6 @@ class PRSet:
         return [pr.head_sha for pr in self.items]
 
     @property
-    def merge_refs(self) -> list[str]:
-        return [pr.merge_ref for pr in self.items]
-
-    @property
     def changed_files(self) -> list[str]:
         return sorted({path for pr in self.items for path in pr.changed_files})
 
@@ -914,10 +910,6 @@ def resolve_admin_console_pr_set(arg: str | None) -> PRSet:
             die("could not determine a ref to fetch for the Admin Console PR")
         prs.append(pr)
     return PRSet(prs)
-
-
-def resolve_admin_console_refs(arg: str | None) -> list[str]:
-    return resolve_admin_console_pr_set(arg).refs
 
 
 def resolve_pr_set(arg: str) -> PRSet:
