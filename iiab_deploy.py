@@ -3761,6 +3761,15 @@ def pin_values(
 def make_tar_gz(
     root: Path, out: Any, *, exclude: tuple[str, ...] = ()
 ) -> None:
+    """Write root as a gzip tar with root-owned entries."""
+
+    def as_root(info: tarfile.TarInfo) -> tarfile.TarInfo:
+        info.uid = 0
+        info.gid = 0
+        info.uname = "root"
+        info.gname = "root"
+        return info
+
     close = False
     if isinstance(out, (str, Path)):
         fh = open(out, "wb")
@@ -3769,21 +3778,9 @@ def make_tar_gz(
         fh = out
     try:
         with tarfile.open(fileobj=fh, mode="w:gz") as tar:
-            for path in sorted(root.rglob("*")):
-                relative = path.relative_to(root)
-                if exclude and relative.parts and relative.parts[0] in exclude:
-                    continue
-                arc = relative.as_posix()
-                info = tar.gettarinfo(str(path), arcname=arc)
-                info.uid = 0
-                info.gid = 0
-                info.uname = "root"
-                info.gname = "root"
-                if info.isfile():
-                    with open(path, "rb") as src:
-                        tar.addfile(info, src)
-                else:
-                    tar.addfile(info)
+            for path in sorted(root.iterdir()):
+                if path.name not in exclude:
+                    tar.add(path, arcname=path.name, filter=as_root)
     finally:
         if close:
             fh.close()
