@@ -1799,21 +1799,71 @@ def _local_fstype(path: str, hinted: str) -> str:
     ).stdout.strip()
 
 
-def _local_decompressor(compression: str) -> str:
+def _decompressor_command(compression: str) -> str:
     command = {
         "xz": "xz",
         "gzip": "gzip",
         "zstd": "zstd",
     }.get(compression, "")
     if not command or not shutil.which(command):
-        die(f"{command or compression} is required for local image handling")
+        die(f"{command or compression} is required to decompress the image")
     return command
+
+
+def _curl_download(url: str, dest: Path) -> None:
+    log(f"downloading {url}")
+    run(
+        [
+            "curl",
+            "-fL",
+            "--retry",
+            "3",
+            "--retry-delay",
+            "5",
+            "--connect-timeout",
+            "30",
+            "--progress-bar",
+            "-o",
+            str(dest),
+            url,
+        ],
+        capture=False,
+    )
+
+
+def _write_raw_image(image: ImageInfo, source: Path, dest: Path) -> None:
+    """Write an uncompressed raw image from a downloaded image file."""
+    if image.compression == "qcow2":
+        if not shutil.which("qemu-img"):
+            die(
+                "qemu-img is required to convert the Ubuntu cloud "
+                "image (install qemu-utils)"
+            )
+        subprocess.run(
+            [
+                "qemu-img",
+                "convert",
+                "-f",
+                "qcow2",
+                "-O",
+                "raw",
+                str(source),
+                str(dest),
+            ],
+            check=True,
+        )
+    elif image.compression == "none":
+        shutil.move(str(source), str(dest))
+    else:
+        command = _decompressor_command(image.compression)
+        with open(dest, "wb") as out:
+            subprocess.run([command, "-dc", str(source)], stdout=out, check=True)
 
 
 def _local_raw_size(image_path: Path, compression: str) -> int:
     if compression == "none":
         return image_path.stat().st_size
-    command = _local_decompressor(compression)
+    command = _decompressor_command(compression)
     reader = subprocess.Popen(
         [command, "-dc", str(image_path)],
         stdout=subprocess.PIPE,
@@ -1872,25 +1922,8 @@ def fetch_remote_image(
         target.unlink()
     download = cache_dir / (image.label + ".download")
     download.unlink(missing_ok=True)
-    log(f"downloading {image.url}")
     try:
-        run(
-            [
-                "curl",
-                "-fL",
-                "--retry",
-                "3",
-                "--retry-delay",
-                "5",
-                "--connect-timeout",
-                "30",
-                "--progress-bar",
-                "-o",
-                str(download),
-                image.url,
-            ],
-            capture=False,
-        )
+        _curl_download(image.url, download)
         if disable_verify:
             warn("remote image verification disabled")
         elif image.sha256:
@@ -1941,7 +1974,7 @@ def write_local_image(
             input_file = open(image_path, "rb")
             source = input_file
         else:
-            command = _local_decompressor(compression)
+            command = _decompressor_command(compression)
             decompressor = subprocess.Popen(
                 [command, "-dc", str(image_path)],
                 stdout=subprocess.PIPE,
@@ -4154,80 +4187,18 @@ def prepare_netburn_image(
         == image.sha256.lower()
     )
     if not trusted:
-        if raw.exists():
-            raw.unlink()
+        raw.unlink(missing_ok=True)
         download = cache_dir / (image.label + ".download")
-        if download.exists():
-            download.unlink()
-        log(f"downloading {image.url}")
-        run(
-            [
-                "curl",
-                "-fL",
-                "--retry",
-                "3",
-                "--retry-delay",
-                "5",
-                "--connect-timeout",
-                "30",
-                "--progress-bar",
-                "-o",
-                str(download),
-                image.url,
-            ],
-            capture=False,
-        )
+        download.unlink(missing_ok=True)
+        _curl_download(image.url, download)
         verify_sha256(download, image.sha256)
         log("preparing the raw image")
         try:
-            if image.compression == "qcow2":
-                if not shutil.which("qemu-img"):
-                    die(
-                        "qemu-img is required to convert the Ubuntu cloud "
-                        "image (install qemu-utils)"
-                    )
-                subprocess.run(
-                    [
-                        "qemu-img",
-                        "convert",
-                        "-f",
-                        "qcow2",
-                        "-O",
-                        "raw",
-                        str(download),
-                        str(raw),
-                    ],
-                    check=True,
-                )
-            else:
-                with open(raw, "wb") as out:
-                    if image.compression == "xz":
-                        if not shutil.which("xz"):
-                            die(
-                                "xz is required to decompress the "
-                                "Raspberry Pi image"
-                            )
-                        subprocess.run(
-                            ["xz", "-dc", str(download)], stdout=out, check=True
-                        )
-                    elif image.compression in ("gzip", "gz"):
-                        subprocess.run(
-                            ["gzip", "-dc", str(download)], stdout=out, check=True
-                        )
-                    elif image.compression in ("zstd", "zst"):
-                        if not shutil.which("zstd"):
-                            die("zstd is required to decompress the image")
-                        subprocess.run(
-                            ["zstd", "-dc", str(download)], stdout=out, check=True
-                        )
-                    else:
-                        out.close()
-                        shutil.move(str(download), str(raw))
+            _write_raw_image(image, download, raw)
         except Exception:
             raw.unlink(missing_ok=True)
             raise
-        if download.exists():
-            download.unlink()
+        download.unlink(missing_ok=True)
         stamp.write_text(image.sha256 + "\n", encoding="utf-8")
     else:
         log(f"using cached {raw}")
