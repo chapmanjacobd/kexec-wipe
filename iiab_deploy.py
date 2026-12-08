@@ -5146,35 +5146,8 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.dry_run:
             log("dry run: building the payload locally for validation")
-            stage = make_stage(
-                args=args,
-                probe=probe,
-                pr=pr,
-                image=image,
-                hostname=hostname,
-                post_user=post_user,
-                disk_dev=disk_dev,
-                is_root_disk=is_root_disk,
-                roles=roles,
-                roles_override=roles_override,
-                admin_console_refs=admin_console_refs,
-                user_data=user_data,
-                network_config=network_config,
-                meta_data=meta_data,
-                profile=profile,
-                netburn_url="",
-                netburn_image_size=0,
-            )
-            log(f"stage: {stage}")
-            if args.keep_payload:
-                log("kept the stage")
-            else:
-                shutil.rmtree(stage, ignore_errors=True)
-                stage = None
-            log("dry run: no changes made to the target")
-            return 0
 
-        if args.netburn:
+        if args.netburn and not args.dry_run:
             raw, gz = prepare_netburn_image(
                 image, Path(args.cache_dir).expanduser()
             )
@@ -5209,6 +5182,12 @@ def main(argv: list[str] | None = None) -> int:
             netburn_image_size=netburn_image_size,
         )
         log(f"stage: {stage}")
+        if args.dry_run:
+            if args.keep_payload:
+                log("kept the stage")
+            log("dry run: no changes made to the target")
+            return 0
+
         deploy_id = (stage / "deploy-id").read_text(encoding="utf-8").strip()
         if not deploy_id:
             die("internal error: empty deploy id")
