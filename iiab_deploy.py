@@ -4618,6 +4618,55 @@ def resolve_roles(
     return roles, roles_override
 
 
+def resolve_admin_console(args: argparse.Namespace) -> list[str]:
+    """Reject contradictory flags and resolve the Admin Console PR set."""
+    if args.no_admin_console and args.admin_console_pr:
+        die("--admin-console-pr cannot be combined with --no-admin-console")
+    prs = resolve_admin_console_pr_set(args.admin_console_pr)
+    check_pr_merges(prs, enabled=not args.skip_merge_check)
+    return prs.refs
+
+
+def load_cloudinit(args: argparse.Namespace, hostname: str) -> tuple[str, str]:
+    """Read and hostname-rewrite cloud-init user-data and network-config."""
+    user_data_path = Path(args.cloudinit_userdata).expanduser()
+    network_path = Path(args.cloudinit_networkconfig).expanduser()
+    for path in (user_data_path, network_path):
+        if not path.is_file():
+            die(f"missing {path}")
+    return (
+        rewrite_user_data(user_data_path.read_text(encoding="utf-8"), hostname),
+        network_path.read_text(encoding="utf-8"),
+    )
+
+
+def resolve_post_user(
+    args: argparse.Namespace, user_data: str, profile: str
+) -> str:
+    post_user = args.post_user or parse_post_user(user_data, profile)
+    if not re.match(r"^[A-Za-z_][A-Za-z0-9_.-]*$", post_user):
+        die(f"invalid post-boot user name: {post_user!r}")
+    return post_user
+
+
+def cloudinit_meta_data(hostname: str) -> str:
+    return (
+        f"instance-id: iiab-deploy-{hostname}-{int(time.time())}\n"
+        f"local-hostname: {hostname}\n"
+    )
+
+
+def confirm_target(
+    args: argparse.Namespace, expected: str, prompt: str
+) -> None:
+    if args.yes or args.dry_run:
+        return
+    if not sys.stdin.isatty():
+        die("refusing to overwrite without --yes (stdin is not a TTY)")
+    if input(prompt).strip() != expected:
+        die("confirmation did not match; aborted")
+
+
 def run_local_mode(args: argparse.Namespace) -> int:
     if args.netburn:
         die("--netburn cannot be combined with --local-device")
@@ -4637,11 +4686,7 @@ def run_local_mode(args: argparse.Namespace) -> int:
 
     pr = resolve_pr_set(args.pr)
     check_pr_merges(pr, enabled=not args.skip_merge_check)
-    if args.no_admin_console and args.admin_console_pr:
-        die("--admin-console-pr cannot be combined with --no-admin-console")
-    admin_console_pr = resolve_admin_console_pr_set(args.admin_console_pr)
-    check_pr_merges(admin_console_pr, enabled=not args.skip_merge_check)
-    admin_console_refs = admin_console_pr.refs
+    admin_console_refs = resolve_admin_console(args)
 
     probe: dict[str, Any] = {
         "HOSTNAME": "",
@@ -4660,25 +4705,10 @@ def run_local_mode(args: argparse.Namespace) -> int:
     hostname = (args.hostname or "box").strip()
     if not valid_hostname(hostname):
         die(f"invalid hostname: {hostname!r}")
-    user_data_path = Path(args.cloudinit_userdata).expanduser()
-    network_path = Path(args.cloudinit_networkconfig).expanduser()
-    if not user_data_path.is_file():
-        die(f"missing {user_data_path}")
-    if not network_path.is_file():
-        die(f"missing {network_path}")
-    user_data = rewrite_user_data(
-        user_data_path.read_text(encoding="utf-8"), hostname
-    )
-    network_config = normalize_local_network_config(
-        network_path.read_text(encoding="utf-8")
-    )
-    post_user = args.post_user or parse_post_user(user_data, profile)
-    if not re.match(r"^[A-Za-z_][A-Za-z0-9_.-]*$", post_user):
-        die(f"invalid post-boot user name: {post_user!r}")
-    meta_data = (
-        f"instance-id: iiab-deploy-{hostname}-{int(time.time())}\n"
-        f"local-hostname: {hostname}\n"
-    )
+    user_data, network_config = load_cloudinit(args, hostname)
+    network_config = normalize_local_network_config(network_config)
+    post_user = resolve_post_user(args, user_data, profile)
+    meta_data = cloudinit_meta_data(hostname)
 
     roles, roles_override = resolve_roles(args.roles, pr.auto_roles)
 
@@ -4695,12 +4725,9 @@ def run_local_mode(args: argparse.Namespace) -> int:
         admin_console_refs=admin_console_refs,
         post_user=post_user,
     )
-    if not args.yes and not args.dry_run:
-        if not sys.stdin.isatty():
-            die("refusing to overwrite without --yes (stdin is not a TTY)")
-        answer = input(f"Type the target device path ({device}) to confirm: ")
-        if answer.strip() != device:
-            die("confirmation did not match; aborted")
+    confirm_target(
+        args, device, f"Type the target device path ({device}) to confirm: "
+    )
 
     stage: Path | None = None
     try:
@@ -5101,11 +5128,7 @@ def main(argv: list[str] | None = None) -> int:
         log(f"changed roles: {' '.join(pr.auto_roles) or '<none>'}")
         if pr.modules_changed:
             log("PR also changes modules/; get_curl tests will run on first boot")
-        if args.no_admin_console and args.admin_console_pr:
-            die("--admin-console-pr cannot be combined with --no-admin-console")
-        admin_console_pr = resolve_admin_console_pr_set(args.admin_console_pr)
-        check_pr_merges(admin_console_pr, enabled=not args.skip_merge_check)
-        admin_console_refs = admin_console_pr.refs
+        admin_console_refs = resolve_admin_console(args)
 
         log("resolving the image")
         image = choose_image(profile, arch)
@@ -5121,29 +5144,16 @@ def main(argv: list[str] | None = None) -> int:
         if not valid_hostname(hostname):
             die(f"invalid hostname: {hostname!r}")
 
-        user_data_path = Path(args.cloudinit_userdata).expanduser()
-        network_path = Path(args.cloudinit_networkconfig).expanduser()
-        if not user_data_path.is_file():
-            die(f"missing {user_data_path}")
-        if not network_path.is_file():
-            die(f"missing {network_path}")
-        user_data = user_data_path.read_text(encoding="utf-8")
-        network_config = network_path.read_text(encoding="utf-8")
-        post_user = args.post_user or parse_post_user(user_data, profile)
-        if not re.match(r"^[A-Za-z_][A-Za-z0-9_.-]*$", post_user):
-            die(f"invalid post-boot user name: {post_user!r}")
+        user_data, network_config = load_cloudinit(args, hostname)
+        post_user = resolve_post_user(args, user_data, profile)
 
-        user_data = rewrite_user_data(user_data, hostname)
         network_config, network_notes = rewrite_network_config(
             network_config,
             probe,
             pin_ip=not args.no_pin_ip,
             pin_ipv6=not args.no_pin_ipv6,
         )
-        meta_data = (
-            f"instance-id: iiab-deploy-{hostname}-{int(time.time())}\n"
-            f"local-hostname: {hostname}\n"
-        )
+        meta_data = cloudinit_meta_data(hostname)
 
         roles, roles_override = resolve_roles(args.roles, pr.auto_roles)
 
@@ -5177,14 +5187,11 @@ def main(argv: list[str] | None = None) -> int:
             post_user=post_user,
         )
 
-        if not args.yes and not args.dry_run:
-            if not sys.stdin.isatty():
-                die("refusing to overwrite without --yes (stdin is not a TTY)")
-            answer = input(
-                f"Type the current hostname ({current_hostname}) to confirm: "
-            )
-            if answer.strip() != current_hostname:
-                die("confirmation did not match; aborted")
+        confirm_target(
+            args,
+            current_hostname,
+            f"Type the current hostname ({current_hostname}) to confirm: ",
+        )
 
         if args.dry_run:
             log("dry run: building the payload locally for validation")
