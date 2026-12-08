@@ -1,0 +1,28 @@
+[Unit]
+Description=IIAB deploy first-boot install
+Wants=network-online.target cloud-final.service
+After=cloud-final.service network-online.target
+# getty is held off the console by a condition drop-in while the install is
+# pending (see FIRSTBOOT_GETTY_DROPIN); do not add Conflicts= here for the
+# same reason.
+ConditionPathExists=!/var/lib/iiab-deploy/attempted
+ConditionPathExists=!/var/lib/iiab-deploy/done
+ConditionPathExists=!/var/lib/iiab-deploy/failed
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/iiab-deploy-firstboot
+# The script copies its output to the actual local consoles itself (HDMI and
+# the real serial UART), so systemd only needs to keep the journal copy.
+StandardOutput=journal
+StandardError=journal
+TimeoutStartSec=0
+RemainAfterExit=yes
+
+[Install]
+# cloud-final.service is ordered After=multi-user.target on Raspberry Pi
+# OS.  Being WantedBy=multi-user.target with After=cloud-final.service
+# therefore creates an ordering cycle, and systemd deletes this unit's start
+# job to break it (so the install never runs).  cloud-init.target is the
+# synchronization point that is itself after multi-user/cloud-final.
+WantedBy=cloud-init.target
