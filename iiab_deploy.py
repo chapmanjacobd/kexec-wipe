@@ -1430,6 +1430,25 @@ def _parse_network_config(
     return yaml, data
 
 
+def _require_network_config_v2(data: dict[str, Any]) -> None:
+    version = data.get("version")
+    if version is not None and version != 2:
+        die(
+            "network-config must be version 2 "
+            f"(found version {version!r}); convert it before deploying"
+        )
+
+
+def _dump_network_config(yaml: Any, data: dict[str, Any]) -> str:
+    data["version"] = 2
+    return yaml.safe_dump(
+        data,
+        sort_keys=False,
+        default_flow_style=False,
+        width=1000,
+    )
+
+
 def rewrite_network_config(
     text: str,
     probe: dict[str, Any],
@@ -1473,12 +1492,7 @@ def rewrite_network_config(
         text, require_wrapped_version=True
     )
 
-    version = data.get("version")
-    if version is not None and version != 2:
-        die(
-            "network-config must be version 2 "
-            f"(found version {version!r}); convert it before deploying"
-        )
+    _require_network_config_v2(data)
 
     ethernets = _remap_section(data.get("ethernets"), eth)
     wifis = _remap_section(data.get("wifis"), sorted(wifi))
@@ -1609,15 +1623,7 @@ def rewrite_network_config(
         data["wifis"] = wifis
     else:
         data.pop("wifis", None)
-    data["version"] = 2
-
-    out = yaml.safe_dump(
-        data,
-        sort_keys=False,
-        default_flow_style=False,
-        width=1000,
-    )
-    return out, notes
+    return _dump_network_config(yaml, data), notes
 
 
 def normalize_local_network_config(text: str) -> str:
@@ -1627,19 +1633,8 @@ def normalize_local_network_config(text: str) -> str:
     )
     if yaml is None:
         return text
-    version = data.get("version")
-    if version is not None and version != 2:
-        die(
-            "network-config must be version 2 "
-            f"(found version {version!r}); convert it before deploying"
-        )
-    data["version"] = 2
-    return yaml.safe_dump(
-        data,
-        sort_keys=False,
-        default_flow_style=False,
-        width=1000,
-    )
+    _require_network_config_v2(data)
+    return _dump_network_config(yaml, data)
 
 
 def choose_disk(
