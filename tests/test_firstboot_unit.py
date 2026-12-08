@@ -176,6 +176,38 @@ class FirstbootStateTest(unittest.TestCase):
         )
 
 
+class FirstbootZramTest(unittest.TestCase):
+    """IIAB's swapfile override disables RasPiOS 13's zram half of zram+file."""
+
+    def test_zram_drop_in_outranks_the_swapfile(self) -> None:
+        script = IIAB_DEPLOY.FIRSTBOOT_SH
+        self.assertIn("[zram0]", script)
+        # rpi-swap keeps the 1.5 GiB swapfile at the default priority 100.
+        self.assertIn("swap-priority=200", script)
+
+    def test_zram_size_follows_rpi_swap_defaults(self) -> None:
+        script = IIAB_DEPLOY.FIRSTBOOT_SH
+        # rpi-swap's Zram defaults are RamMultiplier=1, MaxSizeMiB=2048.
+        self.assertIn("zram-size=min(ram, 2048)", script)
+
+    def test_zram_drop_in_is_limited_to_raspberry_pi_swap(self) -> None:
+        script = IIAB_DEPLOY.FIRSTBOOT_SH
+        self.assertIn("[ -f /etc/rpi/swap.conf ]", script)
+        self.assertIn("[ -f /usr/lib/systemd/zram-generator.conf ]", script)
+
+    def test_zram_config_lands_before_iiab_installs(self) -> None:
+        script = IIAB_DEPLOY.FIRSTBOOT_SH
+        self.assertLess(
+            script.index("Enabling compressed-RAM swap (zram)"),
+            script.index('section "Running iiab-install'),
+        )
+
+    def test_existing_zram_is_left_alone(self) -> None:
+        script = IIAB_DEPLOY.FIRSTBOOT_SH
+        self.assertIn("swapon --show", script)
+        self.assertIn("! zram_swap_active", script)
+
+
 class UserconfigMaskTest(unittest.TestCase):
     def test_rpi_payload_masks_the_user_dialog(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

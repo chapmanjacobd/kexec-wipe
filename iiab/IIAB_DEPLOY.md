@@ -304,7 +304,11 @@ The injected unit is `iiab-deploy-firstboot.service`. On first boot it:
 1. Waits for network and cloud-init.
 2. Installs any missing base packages, grows the root partition/filesystem,
    and on Raspberry Pi OS optionally runs `apt full-upgrade`
-   (`--skip-rpi-upgrade` disables that).
+   (`--skip-rpi-upgrade` disables that). On Raspberry Pi OS it also adds a
+   zram-generator drop-in when zram is not already active: compressed-RAM
+   swap sized to `min(ram, 2048)` at priority 200 ahead of IIAB's swapfile,
+   started immediately so the install does not swap to the SD card. Stock
+   RasPiOS 13 images already run zram, so their vendor sizing is left alone.
 3. Clones the PR repository and checks out the merge ref (or head ref/SHA).
 4. Copies `vars/local_vars_tiny.yml` to `/etc/iiab/local_vars.yml`, sets
    `iiab_hostname`, the pinned WAN values, and `rpi_image` on Raspberry Pi.

@@ -392,6 +392,38 @@ else
         fail "some base packages could not be installed"
 fi
 
+# IIAB's RPi image build forces rpi-swap's Mechanism=swapfile, which puts all
+# swap traffic on the SD card.  RasPiOS 13 defaults to zram+file, so restore
+# the compressed-RAM half at a higher priority and leave the swapfile as
+# overflow.  The size follows rpi-swap's Zram defaults (RamMultiplier=1,
+# MaxSizeMiB=2048).  Skipped when zram is already active, so a stock RasPiOS 13
+# image keeps rpi-swap's own sizing.
+section "Enabling compressed-RAM swap (zram)"
+ZRAM_DROPIN=/etc/systemd/zram-generator.conf.d/50-iiab-zram.conf
+zram_swap_active() {
+    swapon --show=NAME --noheadings 2>/dev/null | grep -qx '/dev/zram0'
+}
+if [ -f /etc/rpi/swap.conf ] && [ -f /usr/lib/systemd/zram-generator.conf ] &&
+    ! zram_swap_active; then
+    if [ ! -f "$ZRAM_DROPIN" ]; then
+        echo "Adding zram0 at priority 200 in front of the IIAB swapfile"
+        mkdir -p "$(dirname "$ZRAM_DROPIN")"
+        cat <<'EOF' > "$ZRAM_DROPIN"
+[zram0]
+host-memory-limit=none
+fs-type=swap
+zram-size=min(ram, 2048)
+compression-algorithm=zstd
+swap-priority=200
+EOF
+    fi
+    # Generators only rerun at boot.  Reload and start the swap unit so this
+    # install gets zram too, without waiting for the post-install reboot.
+    systemctl daemon-reload
+    systemctl start dev-zram0.swap ||
+        echo "WARNING: could not start zram0 now; it will start on the next boot"
+fi
+
 # An attachable read-only viewer over SSH, after tmux is installed.  The
 # install itself stays in the systemd unit, so losing SSH never interrupts it.
 if command -v tmux >/dev/null 2>&1; then
