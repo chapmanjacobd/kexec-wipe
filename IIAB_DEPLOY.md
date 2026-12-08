@@ -1,13 +1,16 @@
 # iiab-deploy
 
-`iiab_deploy.py` reimages an SSH-accessible machine, installs Internet-in-a-Box
-(IIAB) on first boot, and then runs the IIAB roles changed by a GitHub pull
-request.
+`iiab/iiab_deploy.py` reimages an SSH-accessible machine, installs
+Internet-in-a-Box (IIAB) on first boot, and then runs the IIAB roles changed by
+a GitHub pull request. `iiab/iiab_flash.py` writes a raw image to a local USB
+or microSD device and injects the same first-boot payload.
 
-It is a single-file Python tool. The target keeps its current kernel long
-enough to unpack its own initramfs, replace `/init` with a small image writer,
-and `kexec` into that writer. This works even when the disk being overwritten
-contains the running root filesystem.
+The two scripts are standalone, so each can be run on its own. They share the
+real first-boot payload files in `iiab/firstboot/` (`firstboot.sh`, the systemd
+unit, and the getty drop-in). The deploy script keeps the target's current
+kernel long enough to unpack its own initramfs, replace `/init` with a small
+image writer, and `kexec` into that writer. This works even when the disk being
+overwritten contains the running root filesystem.
 
 > **This erases the target disk. There is no undo.** Use `--dry-run` first and
 > verify the hostname, disk, and image in the printed plan.
@@ -15,14 +18,14 @@ contains the running root filesystem.
 ## Quick start
 
 ```bash
-./iiab_deploy.py 192.168.1.219 4543
+./iiab/iiab_deploy.py 192.168.1.219 4543
 ```
 
 The tool prints a plan and asks you to type the target's **current hostname**
 before it changes anything. To skip the prompt:
 
 ```bash
-./iiab_deploy.py xk@box 4543 --yes --hostname box --disk /dev/nvme0n1
+./iiab/iiab_deploy.py xk@box 4543 --yes --hostname box --disk /dev/nvme0n1
 ```
 
 A PR can be given as a number, `iiab/iiab#4543`, or a full URL. Multiple
@@ -30,8 +33,8 @@ IIAB PRs can be comma-separated; they are fetched and merged in the order
 provided:
 
 ```bash
-./iiab_deploy.py 192.168.1.219 https://github.com/iiab/iiab/pull/4543
-./iiab_deploy.py 192.168.1.219 4543,4544
+./iiab/iiab_deploy.py 192.168.1.219 https://github.com/iiab/iiab/pull/4543
+./iiab/iiab_deploy.py 192.168.1.219 4543,4544
 ```
 
 Before anything is written, multiple PRs are replay-merged in a temporary
@@ -156,7 +159,7 @@ active.
 ### Dry run
 
 ```bash
-./iiab_deploy.py 192.168.1.219 4543 --dry-run --keep-payload /tmp/iiab-stage
+./iiab/iiab_deploy.py 192.168.1.219 4543 --dry-run --keep-payload /tmp/iiab-stage
 ```
 
 This probes the target, resolves the PR and image, rewrites the cloud-init
@@ -168,7 +171,7 @@ passes the Secure Boot/kexec checks; only the disk is left alone.
 ### Netburn (HTTP image delivery)
 
 ```bash
-./iiab_deploy.py 192.168.1.219 4543 --netburn
+./iiab/iiab_deploy.py 192.168.1.219 4543 --netburn
 ```
 
 Instead of uploading/decompressing the image on the target, the control host
@@ -190,18 +193,18 @@ before streaming, so do not stop the tool while bytes are still flowing.
 
 ### Local USB/microSD image writing
 
-Use `--local-device` when the USB or microSD device is attached to the machine
-where this script is running. This mode is a local replacement for Raspberry
-Pi Imager: it writes a raw Raspberry Pi image, mounts its root and boot
-partitions, copies the cloud-init NoCloud seed and IIAB first-boot service,
-then exits. It does not use SSH or kexec.
+Use `iiab/iiab_flash.py` with `--local-device` when the USB or microSD device
+is attached to the machine where this script is running. This mode is a local
+replacement for Raspberry Pi Imager: it writes a raw Raspberry Pi image, mounts
+its root and boot partitions, copies the cloud-init NoCloud seed and IIAB
+first-boot service, then exits. It does not use SSH or kexec.
 
 `--image` accepts a local file or an `http(s)` URL. Remote images are downloaded
 to the `images/` subdirectory of `--cache-dir` and reused on later runs; a
 download interrupted partway is never written to the device.
 
 ```bash
-./iiab_deploy.py \
+./iiab/iiab_flash.py \
     --local-device /dev/disk/by-path/pci-0000:00:14.0-usb-0:3:1.0-scsi-0:0:0:0 \
     --image https://github.com/iiab/iiab/releases/download/daily-261113-2126-PR4574/iiab-8.3-rpios-tiny-261113-PR4574.img.zst \
     --cloudinit-userdata ~/.local/bin/cloudinit/user-data \
@@ -227,14 +230,14 @@ After the device boots, cloud-init creates the configured user and
 By default the roles are auto-detected from the PR's changed files:
 
 ```bash
-./iiab_deploy.py 192.168.1.219 4543
+./iiab/iiab_deploy.py 192.168.1.219 4543
 # changed roles: 0-init 7-edu-apps network zimantic
 ```
 
 Override the list (comma or whitespace separated):
 
 ```bash
-./iiab_deploy.py 192.168.1.219 4543 \
+./iiab/iiab_deploy.py 192.168.1.219 4543 \
     --roles 0-init,7-edu-apps,network,zimantic
 ```
 
@@ -257,14 +260,14 @@ The new hostname defaults to the target's current hostname. To require a
 specific current hostname before overwriting:
 
 ```bash
-./iiab_deploy.py 192.168.1.219 4543 --expect-hostname oldbox --hostname box
+./iiab/iiab_deploy.py 192.168.1.219 4543 --expect-hostname oldbox --hostname box
 ```
 
 The new system's IPv4 address, netmask, gateway, and first DNS server are
 pinned by default. To leave IPv4 on DHCP:
 
 ```bash
-./iiab_deploy.py 192.168.1.219 4543 --no-pin-ip
+./iiab/iiab_deploy.py 192.168.1.219 4543 --no-pin-ip
 ```
 
 `--no-pin-ip` removes any static IPv4 configuration inherited from
@@ -276,7 +279,7 @@ To pin a different address, gateway, or DNS server, use explicit overrides.
 netmask:
 
 ```bash
-./iiab_deploy.py 192.168.1.219 4543 \
+./iiab/iiab_deploy.py 192.168.1.219 4543 \
     --ip 192.168.1.50/24 --gateway 192.168.1.1 --dns 1.1.1.1,9.9.9.9
 ```
 

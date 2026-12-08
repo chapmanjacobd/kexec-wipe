@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """
-iiab-deploy - reimage a machine and install Internet-in-a-Box from a PR.
+iiab-deploy - reimage a machine over SSH and install Internet-in-a-Box from a PR.
+
+This is the SSH/kexec half of the IIAB deploy tools.  It probes a running
+machine, builds a first-boot payload, replaces the target's initramfs with a
+small image writer, and kexecs into it.  After the new image boots it waits for
+SSH, follows the first-boot install, and prints the result.
 
 The control host (where this script runs) needs:
   * key-only SSH access to the target (passwordless sudo, or root)
@@ -10,34 +15,16 @@ The control host (where this script runs) needs:
   * curl/tar/gzip for staging
 
 The target is expected to be Ubuntu, Raspberry Pi OS, or another
-Debian/Ubuntu derivative.  The target's currently-running initramfs is
-unpacked with unmkinitramfs, its /init is replaced with a small writer that
-streams the new image to the target disk, and the result is kexec'd.  This
-works even when the disk being overwritten contains the running root.
+Debian/Ubuntu derivative.  The shared first-boot payload lives in the
+firstboot/ directory next to this file.
 
-After the image is written, the initramfs mounts the new root, injects
-cloud-init NoCloud data and a first-boot systemd unit, then kexecs the new
-kernel (x86) or reboots (arm64/Raspberry Pi).  The first-boot unit installs
-IIAB from the requested PR using vars/local_vars_tiny.yml and then runs the
-PR's changed roles.
-
-With --local-device, the script instead behaves like a Raspberry Pi image
-writer: it writes a local or downloaded raw image to a USB or microSD device,
-mounts the new filesystems, injects the same cloud-init and first-boot payload,
-and leaves the device ready to boot.  This mode does not use SSH or kexec.
+Use iiab_flash.py to write a local USB or microSD device instead of using SSH.
 
 Examples:
-  ./iiab_deploy.py 192.168.1.219 4543
-  ./iiab_deploy.py xk@box 4543 --yes --hostname box --disk /dev/nvme0n1
-  ./iiab_deploy.py 192.168.1.219 https://github.com/iiab/iiab/pull/4543 \\
+  ./iiab/iiab_deploy.py 192.168.1.219 4543
+  ./iiab/iiab_deploy.py xk@box 4543 --yes --hostname box --disk /dev/nvme0n1
+  ./iiab/iiab_deploy.py 192.168.1.219 https://github.com/iiab/iiab/pull/4543 \
       --roles 0-init,7-edu-apps,network,zimantic --netburn
-  ./iiab_deploy.py --local-device /dev/disk/by-path/... \\
-      --image ~/Downloads/2026-10-06-raspios-trixie-arm64-lite.img.xz 4543
-  ./iiab_deploy.py --local-device /dev/disk/by-path/... \\
-      --image https://example.com/release/raspios-trixie.img.zst 4543
-
-This tool is intentionally a single file so it can be copied to another
-machine.  The remote shell payloads are embedded near the bottom.
 """
 
 from __future__ import annotations
@@ -69,32 +56,68 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, NoReturn
 
+FIRSTBOOT_DIR = Path(__file__).resolve().parent / "firstboot"
+FIRSTBOOT_GETTY_DROPIN_UNITS = (
+    "getty@tty1.service",
+    "getty@tty3.service",
+    "getty@tty4.service",
+    "serial-getty@ttyS0.service",
+    "serial-getty@ttyAMA0.service",
+)
+
+
+def _read_payload(name: str) -> str:
+    path = FIRSTBOOT_DIR / name
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        raise SystemExit(f"iiab deploy payload missing: {path}") from None
+
+
+FIRSTBOOT_GETTY_DROPIN = _read_payload("getty-dropin.conf")
+FIRSTBOOT_UNIT = _read_payload("iiab-deploy-firstboot.service")
+FIRSTBOOT_SH = _read_payload("firstboot.sh")
+
+__version__ = "0.1.0"
+
 DEFAULT_REPO = "iiab/iiab"
+
 DEFAULT_ADMIN_CONSOLE_REPO = "iiab/iiab-admin-console"
+
 DEFAULT_SSH_PORT = 22
+
 NETBURN_STALL_MINUTES = 15
+
 REMOTE_STAGE = "/var/tmp/iiab-deploy"
+
 STATE_DIR = "/var/lib/iiab-deploy"
+
 LOG_DIR = "/var/log/iiab-deploy"
+
 DEFAULT_CLOUDINIT_USERDATA = os.path.expanduser(
     "~/.local/bin/cloudinit/user-data"
 )
+
 DEFAULT_CLOUDINIT_NETWORKCONFIG = os.path.expanduser(
     "~/.local/bin/cloudinit/network-config"
 )
-LOCAL_PAYLOAD_HELPER = "--_install-local-payload"
+
 CACHE_DIR = os.path.join(
     os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")),
     "iiab-deploy",
 )
+
 RPI_IMAGE_BASE = "https://downloads.raspberrypi.org/raspios_lite_{arch}_latest"
+
 UBUNTU_IMAGE_BASE = (
     "https://cloud-images.ubuntu.com/releases/26.04/release/"
     "ubuntu-26.04-server-cloudimg-{arch}.img"
 )
+
 UBUNTU_SHA256SUMS = (
     "https://cloud-images.ubuntu.com/releases/26.04/release/SHA256SUMS"
 )
+
 VIRTUAL_IFACE_PREFIXES = (
     "lo",
     "docker",
@@ -183,27 +206,6 @@ def run(
             )
         )
     return p
-
-
-def sync_filesystem(path: str | Path) -> None:
-    """Flush just the filesystem that contains path.
-
-    A bare ``sync`` waits for every dirty filesystem on the host, which can
-    stall for minutes behind unrelated writes.  ``sync -f`` (syncfs) flushes
-    only the filesystem holding path.  Note that ``fsync`` on the mountpoint
-    directory is not a substitute: it does not write back the file data below
-    that directory.
-    """
-    run(["sync", "-f", str(path)])
-
-
-def _local_privileged_command(cmd: list[str]) -> list[str]:
-    if os.geteuid() == 0:
-        return cmd
-    sudo = shutil.which("sudo")
-    if not sudo:
-        die("local-device mode requires sudo for device writes and mounts")
-    return [sudo, *cmd]
 
 
 def http_get_text(url: str, timeout: float = 60.0) -> str:
@@ -1073,86 +1075,6 @@ class ImageInfo:
     compression: str  # xz | gzip | zstd | qcow2 | none
 
 
-def is_remote_image(source: str) -> bool:
-    return bool(re.match(r"https?://", source, re.IGNORECASE))
-
-
-def _compression_from_name(name: str) -> str:
-    lower = name.lower()
-    if lower.endswith(".xz"):
-        return "xz"
-    if lower.endswith((".gz", ".gzip")):
-        return "gzip"
-    if lower.endswith((".zst", ".zstd")):
-        return "zstd"
-    return "none"
-
-
-def _url_image_label(url: str) -> str:
-    path = urllib.parse.urlsplit(url).path
-    label = urllib.parse.unquote(path.rsplit("/", 1)[-1])
-    if not label:
-        die(f"could not determine an image file name from {url}")
-    # Keep cached downloads from escaping the cache directory or acquiring
-    # shell-hostile characters from an unusual URL.
-    return re.sub(r"[^A-Za-z0-9._+-]", "_", label)
-
-
-def remote_image_info(url: str, disable_verify: bool = False) -> ImageInfo:
-    label = _url_image_label(url)
-    if label.lower().endswith((".qcow2", ".qcow")):
-        die("local-device mode accepts raw images, not qcow2; convert it first")
-    sha256 = ""
-    if not disable_verify:
-        parts = urllib.parse.urlsplit(url)
-        checksum_url = urllib.parse.urlunsplit(
-            parts._replace(path=parts.path + ".sha256", query="", fragment="")
-        )
-        try:
-            text = http_get_text(checksum_url, timeout=20)
-        except DeployError:
-            log(f"no checksum available at {checksum_url}")
-        else:
-            fields = text.split()
-            if fields and re.fullmatch(r"[0-9a-fA-F]{64}", fields[0]):
-                sha256 = fields[0]
-            else:
-                warn(f"invalid SHA-256 checksum at {checksum_url}")
-    return ImageInfo(
-        label=label,
-        url=url,
-        sha256=sha256,
-        compression=_compression_from_name(label),
-    )
-
-
-def local_image_info(path_text: str) -> tuple[Path, ImageInfo]:
-    path = Path(path_text).expanduser()
-    if not path.is_file():
-        die(f"local image not found: {path}")
-    if path.name.lower().endswith((".qcow2", ".qcow")):
-        die("local-device mode accepts raw images, not qcow2; convert it first")
-    compression = _compression_from_name(path.name)
-    sha256 = ""
-    for checksum_path in (
-        Path(str(path) + ".sha256"),
-        path.with_suffix(".sha256"),
-    ):
-        if not checksum_path.is_file():
-            continue
-        fields = checksum_path.read_text(encoding="utf-8").split()
-        if not fields or not re.fullmatch(r"[0-9a-fA-F]{64}", fields[0]):
-            die(f"invalid SHA-256 checksum file: {checksum_path}")
-        sha256 = fields[0]
-        break
-    return path.resolve(), ImageInfo(
-        label=path.name,
-        url=str(path.resolve()),
-        sha256=sha256,
-        compression=compression,
-    )
-
-
 def choose_image(profile: str, arch: str) -> ImageInfo:
     if profile == "rpi":
         if arch in ("aarch64", "arm64", "armv7l"):
@@ -1626,17 +1548,6 @@ def rewrite_network_config(
     return _dump_network_config(yaml, data), notes
 
 
-def normalize_local_network_config(text: str) -> str:
-    """Normalize a local NoCloud config without renaming its interfaces."""
-    yaml, data = _parse_network_config(
-        text, require_wrapped_version=False
-    )
-    if yaml is None:
-        return text
-    _require_network_config_v2(data)
-    return _dump_network_config(yaml, data)
-
-
 def choose_disk(
     probe: dict[str, Any], requested: str | None
 ) -> tuple[str, dict[str, Any], bool]:
@@ -1681,159 +1592,6 @@ def choose_disk(
             for d in sorted(disks, key=lambda x: x["NAME"])
         )
     )
-
-
-def _device_mounts(device: str) -> list[tuple[str, str]]:
-    p = run(
-        ["lsblk", "-nrpo", "NAME,MOUNTPOINT", device],
-        check=False,
-        timeout=30,
-        die_on_timeout=False,
-    )
-    mounts: list[tuple[str, str]] = []
-    for line in (p.stdout or "").splitlines():
-        fields = line.split(None, 1)
-        if len(fields) == 2 and fields[1].strip() not in ("", "-"):
-            mounts.append((fields[0], fields[1].strip()))
-    return mounts
-
-
-def _unmount_device(device: str) -> None:
-    for _, mountpoint in _device_mounts(device):
-        run(
-            ["umount", mountpoint],
-            check=False,
-            timeout=30,
-            die_on_timeout=False,
-        )
-
-
-def _refresh_partitions(device: str) -> None:
-    run(
-        _local_privileged_command(["blockdev", "--rereadpt", device]),
-        check=False,
-        timeout=30,
-        die_on_timeout=False,
-    )
-    if shutil.which("udevadm"):
-        run(["udevadm", "settle"], check=False, timeout=30, die_on_timeout=False)
-
-
-def _root_disk_paths() -> set[str] | None:
-    source = run(
-        ["findmnt", "-n", "-o", "SOURCE", "/"],
-        check=False,
-        timeout=30,
-        die_on_timeout=False,
-    ).stdout.strip()
-    if not source or not source.startswith("/dev/"):
-        return None
-    # Btrfs reports the mounted subvolume as /dev/device[/subvolume].
-    # Resolve the underlying device before passing it to lsblk.
-    source = os.path.realpath(source.split("[", 1)[0])
-    p = run(
-        ["lsblk", "-s", "-nrpo", "PATH,TYPE", source],
-        check=False,
-        timeout=30,
-        die_on_timeout=False,
-    )
-    if p.returncode != 0:
-        return None
-    paths: set[str] = set()
-    for line in (p.stdout or "").splitlines():
-        fields = line.rsplit(None, 1)
-        if len(fields) == 2 and fields[1] == "disk":
-            paths.add(os.path.realpath(fields[0]))
-    return paths or None
-
-
-def validate_local_device(requested: str) -> tuple[str, dict[str, Any]]:
-    """Validate and describe a local whole disk before writing it."""
-    # Resolve symlinks such as /dev/disk/by-path before validating or writing.
-    device = os.path.realpath(os.path.expanduser(requested))
-    if not os.path.exists(device):
-        die(f"local device not found: {requested}")
-    kind = run(
-        ["lsblk", "-dnpo", "TYPE", device],
-        check=False,
-        timeout=30,
-        die_on_timeout=False,
-    ).stdout.strip()
-    if kind != "disk":
-        die(f"{requested} is not a whole disk (lsblk type: {kind or 'unknown'})")
-    root_disks = _root_disk_paths()
-    if root_disks is None:
-        die("could not determine the running system's root disk; refusing to write")
-    if device in root_disks:
-        die(f"refusing to overwrite the disk containing this system's root: {device}")
-    mounts = _device_mounts(device)
-    if mounts:
-        die(
-            "local device has mounted partitions; unmount them first:\n"
-            + "\n".join(f"  {part} -> {mount}" for part, mount in mounts)
-        )
-    fields = dict(
-        re.findall(
-            r'(\w+)="([^"]*)"',
-            run(
-                [
-                    "lsblk",
-                    "-dnP",
-                    "-b",
-                    "-o",
-                    "NAME,TYPE,SIZE,MODEL,TRAN",
-                    device,
-                ],
-                check=True,
-                timeout=30,
-            ).stdout,
-        )
-    )
-    fields["NAME"] = Path(device).name
-    fields["PATH"] = device
-    return device, fields
-
-
-def _local_partitions(device: str) -> list[dict[str, str]]:
-    p = run(
-        ["lsblk", "-J", "-o", "PATH,TYPE,FSTYPE", device],
-        check=True,
-        timeout=30,
-    )
-    try:
-        data = json.loads(p.stdout)
-    except json.JSONDecodeError as e:
-        die(f"could not parse lsblk output for {device}: {e}")
-    out: list[dict[str, str]] = []
-
-    def visit(items: Any) -> None:
-        if not isinstance(items, list):
-            return
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            if item.get("type") == "part" and item.get("path"):
-                out.append(
-                    {
-                        "path": str(item["path"]),
-                        "fstype": str(item.get("fstype") or ""),
-                    }
-                )
-            visit(item.get("children"))
-
-    visit(data.get("blockdevices"))
-    return out
-
-
-def _local_fstype(path: str, hinted: str) -> str:
-    if hinted:
-        return hinted
-    return run(
-        ["blkid", "-o", "value", "-s", "TYPE", path],
-        check=False,
-        timeout=30,
-        die_on_timeout=False,
-    ).stdout.strip()
 
 
 def _decompressor_command(compression: str) -> str:
@@ -1896,388 +1654,6 @@ def _write_raw_image(image: ImageInfo, source: Path, dest: Path) -> None:
         with open(dest, "wb") as out:
             subprocess.run([command, "-dc", str(source)], stdout=out, check=True)
 
-
-def _local_raw_size(image_path: Path, compression: str) -> int:
-    if compression == "none":
-        return image_path.stat().st_size
-    command = _decompressor_command(compression)
-    reader = subprocess.Popen(
-        [command, "-dc", str(image_path)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-    )
-    if reader.stdout is None:
-        die(f"could not decompress {image_path.name}")
-    size = 0
-    for chunk in iter(lambda: reader.stdout.read(8 * 1024 * 1024), b""):
-        size += len(chunk)
-    reader.stdout.close()
-    rc = reader.wait()
-    if rc != 0:
-        die(f"decompressing {image_path.name} failed (exit {rc})")
-    return size
-
-
-def verify_image_source(
-    image_path: Path, expected_sha256: str, disable_verify: bool
-) -> None:
-    if disable_verify:
-        warn("local image verification disabled")
-    elif expected_sha256:
-        log(f"verifying {image_path}")
-        verify_sha256(image_path, expected_sha256)
-    else:
-        warn("no local image checksum supplied; writing without verification")
-
-
-def fetch_remote_image(
-    image: ImageInfo,
-    cache_dir: Path,
-    disable_verify: bool,
-) -> Path:
-    """Download a remote image into the cache and return the local path.
-
-    A completed download is reused on later runs.  When a checksum is known,
-    it is verified before the download is promoted to the cache and the
-    checksum is recorded next to it, so an interrupted or stale download is
-    never written to the device.
-    """
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    target = cache_dir / image.label
-    stamp = cache_dir / (image.label + ".sha256")
-    if target.is_file() and target.stat().st_size > 0:
-        trusted = disable_verify or not image.sha256
-        if not trusted and stamp.is_file():
-            trusted = (
-                stamp.read_text(encoding="utf-8").strip().lower()
-                == image.sha256.lower()
-            )
-        if trusted:
-            log(f"using cached {target}")
-            return target
-        log(f"cached {target} is stale; downloading again")
-        target.unlink()
-    download = cache_dir / (image.label + ".download")
-    download.unlink(missing_ok=True)
-    try:
-        _curl_download(image.url, download)
-        if disable_verify:
-            warn("remote image verification disabled")
-        elif image.sha256:
-            log(f"verifying {download}")
-            verify_sha256(download, image.sha256)
-        else:
-            warn("no remote image checksum supplied; writing without verification")
-        download.replace(target)
-        if image.sha256 and not disable_verify:
-            stamp.write_text(image.sha256 + "\n", encoding="utf-8")
-        else:
-            stamp.unlink(missing_ok=True)
-    except BaseException:
-        download.unlink(missing_ok=True)
-        raise
-    return target
-
-
-def write_local_image(
-    image_path: Path,
-    device: str,
-    compression: str,
-) -> None:
-    raw_size = _local_raw_size(image_path, compression)
-    disk_size_text = run(
-        _local_privileged_command(["blockdev", "--getsize64", device]),
-        timeout=30,
-    ).stdout.strip()
-    try:
-        disk_size = int(disk_size_text)
-    except ValueError:
-        die(f"could not determine the size of {device}")
-    if raw_size <= 0:
-        die(f"local image is empty: {image_path}")
-    log(f"image: {format_bytes(raw_size)} raw; device: {format_bytes(disk_size)}")
-    if raw_size > disk_size:
-        die(
-            f"image ({raw_size} bytes) is larger than the target device "
-            f"({disk_size} bytes)"
-        )
-
-    decompressor: subprocess.Popen | None = None
-    input_file: Any = None
-    source: Any = None
-    writer: subprocess.Popen | None = None
-    try:
-        if compression == "none":
-            input_file = open(image_path, "rb")
-            source = input_file
-        else:
-            command = _decompressor_command(compression)
-            decompressor = subprocess.Popen(
-                [command, "-dc", str(image_path)],
-                stdout=subprocess.PIPE,
-            )
-            if decompressor.stdout is None:
-                die(f"could not decompress {image_path.name}")
-            source = decompressor.stdout
-
-        log(f"writing {image_path.name} to {device}")
-        writer = subprocess.Popen(
-            _local_privileged_command(
-                [
-                    "dd",
-                    f"of={device}",
-                    "bs=4M",
-                    "iflag=fullblock",
-                    "oflag=direct",
-                    "conv=fsync",
-                    "status=progress",
-                ]
-            ),
-            stdin=source,
-        )
-        if decompressor is not None and decompressor.stdout is not None:
-            decompressor.stdout.close()
-        writer_rc = writer.wait()
-        decompressor_rc = decompressor.wait() if decompressor is not None else 0
-    finally:
-        if input_file is not None:
-            input_file.close()
-        if writer is not None and writer.poll() is None:
-            writer.terminate()
-        if decompressor is not None and decompressor.poll() is None:
-            decompressor.terminate()
-    if writer_rc != 0:
-        die(f"writing {device} failed (dd exit {writer_rc})")
-    if decompressor_rc != 0:
-        die(f"decompressing {image_path.name} failed (exit {decompressor_rc})")
-    # dd already flushed the image: oflag=direct bypasses the page cache and
-    # conv=fsync issues the device cache flush.  A system-wide sync here would
-    # only wait for unrelated filesystems on the host.
-    _refresh_partitions(device)
-
-
-def install_local_payload(stage: Path, device: str) -> None:
-    """Mount a freshly-written image and install its first-boot payload."""
-    if os.geteuid() != 0:
-        run(
-            _local_privileged_command(
-                [
-                    sys.executable,
-                    str(Path(__file__).resolve()),
-                    LOCAL_PAYLOAD_HELPER,
-                    str(stage),
-                    device,
-                ]
-            ),
-            capture=False,
-        )
-        return
-
-    _unmount_device(device)
-    _refresh_partitions(device)
-    _unmount_device(device)
-
-    partitions = _local_partitions(device)
-    root_part = ""
-    boot_part = ""
-    for part in partitions:
-        fstype = _local_fstype(part["path"], part["fstype"])
-        if fstype in ("ext4", "ext3", "ext2", "xfs", "btrfs") and not root_part:
-            root_part = part["path"]
-        elif fstype in ("vfat", "fat", "fat16", "fat32", "msdos") and not boot_part:
-            boot_part = part["path"]
-    if not root_part:
-        die(f"could not find a Linux root partition on {device}")
-    if not boot_part:
-        die(f"could not find a FAT boot partition on {device}")
-
-    mount_dir = Path(tempfile.mkdtemp(prefix="iiab-deploy-local."))
-    root_dir = mount_dir / "root"
-    root_dir.mkdir()
-    boot_dir: Path | None = None
-    root_mounted = False
-    boot_mounted = False
-    try:
-        run(["mount", "-o", "rw", root_part, str(root_dir)], timeout=60)
-        root_mounted = True
-        for candidate, markers in (
-            (
-                root_dir / "boot" / "firmware",
-                ("cmdline.txt", "config.txt", "start.elf", "start4.elf"),
-            ),
-            (
-                root_dir / "boot",
-                ("cmdline.txt", "config.txt", "start.elf", "start4.elf"),
-            ),
-            (root_dir / "boot" / "efi", ("EFI",)),
-        ):
-            candidate.mkdir(parents=True, exist_ok=True)
-            mounted = run(
-                ["mount", "-o", "rw", boot_part, str(candidate)],
-                check=False,
-                timeout=60,
-                die_on_timeout=False,
-            )
-            if mounted.returncode != 0:
-                continue
-            if any((candidate / marker).exists() for marker in markers):
-                boot_dir = candidate
-                boot_mounted = True
-                break
-            run(
-                ["umount", str(candidate)],
-                check=False,
-                timeout=60,
-                die_on_timeout=False,
-            )
-        if boot_dir is None:
-            die(f"could not identify the boot partition layout on {device}")
-        payload = stage / "payload"
-        # The stage payload was built by the unprivileged user, and this
-        # helper runs as root.  Copying with -a would therefore chown the
-        # image's /, /etc, /usr and /var to that user, which makes systemd
-        # refuse paths ("Detected unsafe path transition") and breaks
-        # services such as php8.4-fpm.  Let the copy create root-owned
-        # entries instead; modes and symlinks are still preserved.
-        run(
-            [
-                "cp",
-                "-a",
-                "--no-preserve=ownership",
-                f"{payload}/.",
-                f"{root_dir}/",
-            ],
-            timeout=120,
-        )
-
-        cloud = payload / "var/lib/iiab-deploy/cloudinit"
-        seed = root_dir / "var/lib/cloud/seed/nocloud"
-        seed.mkdir(parents=True, exist_ok=True)
-        for name in ("user-data", "meta-data", "network-config"):
-            source = cloud / name
-            if not source.is_file():
-                continue
-            shutil.copy2(source, seed / name)
-            shutil.copy2(source, boot_dir / name)
-
-        config = root_dir / "var/lib/iiab-deploy/config.env"
-        env: dict[str, str] = {}
-        if config.is_file():
-            for line in config.read_text(encoding="utf-8").splitlines():
-                if "=" in line:
-                    key, value = line.split("=", 1)
-                    env[key] = value.strip("'\"")
-        hostname = env.get("HOSTNAME", "box")
-        (root_dir / "etc/hostname").write_text(hostname + "\n", encoding="utf-8")
-        hosts = root_dir / "etc/hosts"
-        host_text = hosts.read_text(encoding="utf-8") if hosts.is_file() else ""
-        host_lines = [
-            line for line in host_text.splitlines()
-            if not line.lstrip().startswith("127.0.1.1")
-        ]
-        host_lines.append(f"127.0.1.1\t{hostname}")
-        hosts.write_text("\n".join(host_lines) + "\n", encoding="utf-8")
-        machine_id = root_dir / "etc/machine-id"
-        if machine_id.exists():
-            # systemd treats an empty /etc/machine-id as NOT first boot.
-            # The literal "uninitialized" marker is what makes
-            # ConditionFirstBoot=yes units (SSH host key generation, root
-            # filesystem resize, ...) run on the first boot.
-            machine_id.write_text("uninitialized\n", encoding="utf-8")
-        dbus_machine_id = root_dir / "var/lib/dbus/machine-id"
-        if dbus_machine_id.exists() or dbus_machine_id.is_symlink():
-            dbus_machine_id.unlink()
-
-        for service in (
-            root_dir / "lib/systemd/system/ssh.service",
-            root_dir / "usr/lib/systemd/system/ssh.service",
-        ):
-            if not service.exists():
-                continue
-            wants = root_dir / "etc/systemd/system/multi-user.target.wants"
-            wants.mkdir(parents=True, exist_ok=True)
-            link = wants / "ssh.service"
-            if link.exists() or link.is_symlink():
-                link.unlink()
-            link.symlink_to("/" + service.relative_to(root_dir).as_posix())
-            break
-
-        (root_dir / "boot" / "ssh").touch()
-        (boot_dir / "ssh").touch()
-        cmdline = boot_dir / "cmdline.txt"
-        if cmdline.is_file():
-            text = cmdline.read_text(encoding="utf-8").strip()
-            # The kernel uses the last console= token for /dev/console.  Remove
-            # any tty0/tty1 console, add the serial console if the image has
-            # none, then append tty1 last so systemd's boot/job status does not
-            # follow the installer to its own VT (tty3).
-            text = re.sub(r"\bconsole=tty[01]\b\s*", "", text)
-            text = re.sub(r"\s+", " ", text).strip()
-            if not any(
-                token.startswith(
-                    ("console=ttyS", "console=ttyAMA", "console=serial")
-                )
-                for token in text.split()
-            ):
-                text += " console=ttyS0,115200"
-            text += " console=tty1"
-            cmdline.write_text(text + "\n", encoding="utf-8")
-        sync_filesystem(root_dir)
-        if boot_dir is not None and boot_mounted:
-            sync_filesystem(boot_dir)
-    finally:
-        if boot_mounted:
-            run(
-                ["umount", str(boot_dir)],
-                check=False,
-                timeout=60,
-                die_on_timeout=False,
-            )
-        if root_mounted:
-            run(
-                ["umount", str(root_dir)],
-                check=False,
-                timeout=60,
-                die_on_timeout=False,
-            )
-        shutil.rmtree(mount_dir, ignore_errors=True)
-
-
-# ---------------------------------------------------------------------------
-# Embedded remote payloads
-# ---------------------------------------------------------------------------
-
-# Keep getty off the console while the install is pending.  A
-# ConditionPathExists= drop-in means systemd never starts the getty in the
-# first place, so the boot log stays visible.  Conflicts= would not work:
-# systemd resolves it when it builds the boot transaction, before it evaluates
-# ConditionPathExists=, so it stops getty even on boots that skip the install.
-FIRSTBOOT_DIR = Path(__file__).resolve().parent / "iiab" / "firstboot"
-
-
-def _read_payload(name: str) -> str:
-    path = FIRSTBOOT_DIR / name
-    try:
-        return path.read_text(encoding="utf-8")
-    except OSError:
-        raise SystemExit(f"iiab deploy payload missing: {path}") from None
-
-
-FIRSTBOOT_GETTY_DROPIN = _read_payload("getty-dropin.conf")
-# Only the screens the installer uses get the VT condition: tty1 keeps
-# systemd's boot/job status, tty3 shows the install log and tty4 the pager.
-# tty2 and tty5..6 stay free, so Ctrl+Alt+F2 gives a login prompt after a
-# failed install without covering the log on tty3.
-FIRSTBOOT_GETTY_DROPIN_UNITS = (
-    "getty@tty1.service",
-    "getty@tty3.service",
-    "getty@tty4.service",
-    "serial-getty@.service",
-)
-
-FIRSTBOOT_UNIT = _read_payload("iiab-deploy-firstboot.service")
-
-FIRSTBOOT_SH = _read_payload("firstboot.sh")
 
 REMOTE_SETUP_SH = r'''#!/bin/bash
 # Runs on the target as root, before kexec.  It prepares an initramfs that
@@ -2947,6 +2323,7 @@ fi
 LOG "rebooting into the new system"
 reboot -f
 '''
+
 
 # ---------------------------------------------------------------------------
 # Staging, upload, and post-boot follow-up
@@ -3628,19 +3005,6 @@ def format_bytes(value: Any) -> str:
     return f"{n:.1f} TiB"
 
 
-def device_confirm_token(device: str, disk_info: dict[str, Any]) -> str:
-    """Return the short "<name> <size>" phrase an operator must retype."""
-    name = Path(device).name
-    try:
-        size = int(disk_info.get("SIZE", ""))
-    except (TypeError, ValueError):
-        die(f"could not determine the size of {device}; refusing to confirm")
-    for unit, scale in (("t", 1024**4), ("g", 1024**3), ("m", 1024**2)):
-        if size >= scale:
-            return f"{name} {round(size / scale)}{unit}"
-    return f"{name} {size}b"
-
-
 def print_plan(
     *,
     remote: Remote,
@@ -3705,57 +3069,6 @@ def print_plan(
     print("=" * 70)
     print("This will overwrite the target disk.  There is no undo.")
     print("=" * 70)
-
-
-def print_local_plan(
-    *,
-    device: str,
-    disk_info: dict[str, Any],
-    image: ImageInfo,
-    pr: PRSet,
-    hostname: str,
-    profile: str,
-    roles: list[str],
-    roles_override: bool,
-    admin_console: bool,
-    admin_console_refs: list[str],
-    post_user: str,
-) -> None:
-    print()
-    print("=" * 70)
-    print("IIAB local image plan")
-    print("=" * 70)
-    print(
-        f"Target device:  {device}  {format_bytes(disk_info.get('SIZE', 0))}  "
-        f"{disk_info.get('MODEL', '')}"
-    )
-    print(f"Image:          {image.url}")
-    print(f"Compression:    {image.compression}")
-    print(f"Checksum:       {image.sha256 or '<none supplied>'}")
-    print(f"New hostname:   {hostname}")
-    print(f"Profile:        {profile}")
-    print(f"PR:             {pr.url}  [{pr.state}{', draft' if pr.draft else ''}]")
-    if len(pr.items) > 1:
-        print(f"PRs:            {', '.join(pr.urls)}")
-    print(f"PR ref:         {', '.join(pr.refs)}")
-    print(f"Roles to run:   {' '.join(roles) or '<none>'}"
-          f"{' (override)' if roles_override else ' (auto)'}")
-    admin_label = "enabled" if admin_console else "disabled"
-    if admin_console_refs:
-        admin_label += f" ({', '.join(admin_console_refs)})"
-    print(f"Admin Console:  {admin_label}")
-    print(f"First-boot user: {post_user}")
-    print("First boot:     IIAB installation runs locally after the Pi boots")
-    print("=" * 70)
-    print("This will overwrite the target device.  There is no undo.")
-    print("=" * 70)
-
-
-# ---------------------------------------------------------------------------
-# CLI
-# ---------------------------------------------------------------------------
-
-__version__ = "0.1.0"
 
 
 def valid_hostname(name: str) -> bool:
@@ -3836,119 +3149,6 @@ def confirm_target(
         die("confirmation did not match; aborted")
 
 
-def run_local_mode(args: argparse.Namespace) -> int:
-    if args.netburn:
-        die("--netburn cannot be combined with --local-device")
-    if args.ip or args.gateway or args.dns:
-        die("--ip, --gateway, and --dns require an SSH target")
-    device, disk_info = validate_local_device(args.local_device)
-    remote_image = is_remote_image(args.image)
-    if remote_image:
-        image_path: Path | None = None
-        image = remote_image_info(args.image, args.disable_verify)
-    else:
-        image_path, image = local_image_info(args.image)
-    profile = "rpi" if args.profile == "auto" else args.profile
-    arch = "aarch64" if profile == "rpi" else "x86_64"
-
-    pr = resolve_pr_set(args.pr)
-    check_pr_merges(pr, enabled=not args.skip_merge_check)
-    admin_console_refs = resolve_admin_console(args)
-
-    probe: dict[str, Any] = {
-        "HOSTNAME": "",
-        "OS_PRETTY": "local image",
-        "MODEL": "local media",
-        "ARCH": arch,
-        "ROOT_DISK": device,
-        "MEM_MB": "",
-        "FREE_MB": "",
-        "IP4": "",
-        "IP6": "",
-        "GATEWAY4": "",
-        "GATEWAY6": "",
-        "DNS4": "",
-    }
-    hostname = (args.hostname or "box").strip()
-    if not valid_hostname(hostname):
-        die(f"invalid hostname: {hostname!r}")
-    user_data, network_config = load_cloudinit(args, hostname)
-    network_config = normalize_local_network_config(network_config)
-    post_user = resolve_post_user(args, user_data, profile)
-    meta_data = cloudinit_meta_data(hostname)
-
-    roles, roles_override = resolve_roles(args.roles, pr.auto_roles)
-
-    print_local_plan(
-        device=device,
-        disk_info=disk_info,
-        image=image,
-        pr=pr,
-        hostname=hostname,
-        profile=profile,
-        roles=roles,
-        roles_override=roles_override,
-        admin_console=not args.no_admin_console,
-        admin_console_refs=admin_console_refs,
-        post_user=post_user,
-    )
-    token = device_confirm_token(device, disk_info)
-    confirm_target(args, token, f"Type '{token}' to confirm: ")
-
-    stage: Path | None = None
-    try:
-        stage = make_stage(
-            args=args,
-            probe=probe,
-            pr=pr,
-            image=image,
-            hostname=hostname,
-            post_user=post_user,
-            disk_dev=device,
-            is_root_disk=False,
-            roles=roles,
-            roles_override=roles_override,
-            admin_console_refs=admin_console_refs,
-            user_data=user_data,
-            network_config=network_config,
-            meta_data=meta_data,
-            profile=profile,
-            netburn_url="",
-            netburn_image_size=0,
-        )
-        log(f"stage: {stage}")
-        if args.dry_run:
-            log("dry run: no changes made to the local device")
-            return 0
-        if remote_image:
-            image_path = fetch_remote_image(
-                image,
-                Path(args.cache_dir).expanduser() / "images",
-                args.disable_verify,
-            )
-        else:
-            assert image_path is not None
-            verify_image_source(
-                image_path, image.sha256, args.disable_verify
-            )
-        write_local_image(
-            image_path,
-            device,
-            image.compression,
-        )
-        install_local_payload(stage, device)
-        log(f"local image ready on {device}")
-        print(
-            "Boot the device when ready.  The IIAB first-boot installer will "
-            "run on the new system and write its log to "
-            f"{LOG_DIR}/firstboot.log."
-        )
-        return 0
-    finally:
-        if stage is not None and not args.keep_payload:
-            shutil.rmtree(stage, ignore_errors=True)
-
-
 def check_kexec_safety(probe: dict[str, Any]) -> None:
     secure = str(probe.get("SECUREBOOT", "")).lower()
     if "enabled" in secure:
@@ -3972,12 +3172,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         Examples:
           %(prog)s 192.168.1.219 4543
           %(prog)s xk@box 4543 --yes --hostname box --disk /dev/nvme0n1
-          %(prog)s 192.168.1.219 https://github.com/iiab/iiab/pull/4543 \\
+          %(prog)s 192.168.1.219 https://github.com/iiab/iiab/pull/4543 \
               --roles 0-init,7-edu-apps,network,zimantic --netburn
-          %(prog)s --local-device /dev/disk/by-path/... \\
-              --image ~/Downloads/raspios.img.xz 4543 --yes
-          %(prog)s --local-device /dev/disk/by-path/... \\
-              --image https://example.com/release/raspios.img.zst 4543
 
         The target is reimaged with Raspberry Pi OS Lite arm64 when it is a
         Raspberry Pi, otherwise with the Ubuntu 26.04 cloud image.  Both use
@@ -3991,40 +3187,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p = argparse.ArgumentParser(
         description=(
-            "Reimage an SSH-accessible machine or local removable media and "
-            "install IIAB from a PR."
+            "Reimage an SSH-accessible machine and install IIAB from a PR."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=epilog,
     )
     p.add_argument(
         "address",
-        nargs="?",
-        help="[user@]host[:port] of the target (omit for --local-device)",
+        help="[user@]host[:port] of the target",
     )
     p.add_argument(
         "pr",
-        nargs="?",
         help=(
             "PR number(s), comma-separated (4543,4544), or full "
             "github.com/.../pull/4543 URL(s)"
         ),
-    )
-    p.add_argument(
-        "--local-device",
-        help="write a local image to this whole USB/microSD block device",
-    )
-    p.add_argument(
-        "--image",
-        help=(
-            "raw image for --local-device: a local .img/.xz/.gz/.zst file "
-            "or an http(s) URL"
-        ),
-    )
-    p.add_argument(
-        "--disable-verify",
-        action="store_true",
-        help="skip local/remote image checksum verification and checksum lookup",
     )
     p.add_argument(
         "--yes", action="store_true", help="do not ask for hostname confirmation"
@@ -4192,37 +3369,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--version", action="version", version=f"%(prog)s {__version__}"
     )
-    args = p.parse_args(argv)
-    if args.local_device:
-        if args.address and args.pr:
-            p.error("--local-device accepts one PR positional and no target address")
-        if args.pr is None and args.address:
-            args.pr, args.address = args.address, None
-        if args.pr is None:
-            p.error("one or more PR numbers or URLs are required")
-        if not args.image:
-            p.error("--image is required with --local-device")
-    elif not args.address or not args.pr:
-        p.error("address and PR are required unless --local-device is used")
-    return args
+    return p.parse_args(argv)
+
+
 
 
 def main(argv: list[str] | None = None) -> int:
     args: argparse.Namespace | None = None
     stage: Path | None = None
     server: ImageServer | None = None
-    raw_argv = sys.argv[1:] if argv is None else argv
-    if raw_argv[:1] == [LOCAL_PAYLOAD_HELPER]:
-        if len(raw_argv) != 3:
-            die(f"{LOCAL_PAYLOAD_HELPER} requires a stage path and device")
-        if os.geteuid() != 0:
-            die(f"{LOCAL_PAYLOAD_HELPER} must run as root")
-        install_local_payload(Path(raw_argv[1]), raw_argv[2])
-        return 0
     args = parse_args(argv)
     try:
-        if args.local_device:
-            return run_local_mode(args)
         remote = parse_address(args.address)
         if args.identity:
             remote.identity = args.identity

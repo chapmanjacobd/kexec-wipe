@@ -14,7 +14,9 @@ import pathlib
 import tempfile
 import unittest
 
-MODULE_PATH = pathlib.Path(__file__).resolve().parents[1] / "iiab_deploy.py"
+MODULE_PATH = (
+    pathlib.Path(__file__).resolve().parents[1] / "iiab" / "iiab_deploy.py"
+)
 SPEC = importlib.util.spec_from_file_location("iiab_deploy", MODULE_PATH)
 assert SPEC is not None and SPEC.loader is not None
 IIAB_DEPLOY = importlib.util.module_from_spec(SPEC)

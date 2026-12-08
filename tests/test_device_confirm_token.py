@@ -9,11 +9,13 @@ import importlib.util
 import pathlib
 import unittest
 
-MODULE_PATH = pathlib.Path(__file__).resolve().parents[1] / "iiab_deploy.py"
-SPEC = importlib.util.spec_from_file_location("iiab_deploy", MODULE_PATH)
+MODULE_PATH = (
+    pathlib.Path(__file__).resolve().parents[1] / "iiab" / "iiab_flash.py"
+)
+SPEC = importlib.util.spec_from_file_location("iiab_flash", MODULE_PATH)
 assert SPEC is not None and SPEC.loader is not None
-IIAB_DEPLOY = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(IIAB_DEPLOY)
+IIAB_FLASH = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(IIAB_FLASH)
 
 
 class DeviceConfirmTokenTest(unittest.TestCase):
@@ -28,7 +30,7 @@ class DeviceConfirmTokenTest(unittest.TestCase):
         for device, size, expected in cases:
             with self.subTest(device=device, size=size):
                 self.assertEqual(
-                    IIAB_DEPLOY.device_confirm_token(
+                    IIAB_FLASH.device_confirm_token(
                         device, {"SIZE": str(size)}
                     ),
                     expected,
@@ -36,4 +38,4 @@ class DeviceConfirmTokenTest(unittest.TestCase):
 
     def test_token_refuses_an_unknown_size(self) -> None:
         with self.assertRaises(SystemExit):
-            IIAB_DEPLOY.device_confirm_token("/dev/sdm", {})
+            IIAB_FLASH.device_confirm_token("/dev/sdm", {})
